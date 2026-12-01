@@ -1,0 +1,440 @@
+#include <windows.h>
+#include <windowsx.h>
+#include <shellapi.h>
+#include <objbase.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <wchar.h>
+#include "metrics.h"
+#include "version.h"
+
+#define WM_SAMPLE (WM_APP + 1)
+#define ID_EXIT 100
+#define ID_ABOUT 101
+#define PATH_CAP 1024
+#define ARRAY_COUNT(a) (sizeof(a)/sizeof((a)[0]))
+enum discovery { DISC_UNKNOWN, DISC_RUNNING, DISC_STOPPED, DISC_ABSENT, DISC_WSL1, DISC_NO_SELECTION };
+typedef struct {
+    CRITICAL_SECTION lock;
+    HWND window;
+    HANDLE stop, threads[3], mutex;
+    mm_memory windows;
+    bool windows_ok;
+    uint64_t windows_at, file_started;
+    mm_tracker tracker;
+    enum discovery discovery;
+    bool lease_failed;
+    LONG generation;
+    bool duplicate;
+    wchar_t data_dir[PATH_CAP], snapshot[PATH_CAP], lease[PATH_CAP], lease_tmp[PATH_CAP];
+    wchar_t config[PATH_CAP], distro[256];
+    char lease_token[65];
+    HFONT font;
+    UINT dpi;
+    wchar_t lines[2][256];
+    DWORD startup;
+} app_state;
+static app_state app;
+
+static bool join_path(wchar_t *out, const wchar_t *dir, const wchar_t *name) {
+    return swprintf(out,PATH_CAP,L"%ls\\%ls",dir,name) > 0;
+}
+static void publish(void) { PostMessageW(app.window,WM_SAMPLE,0,0); }
+static DWORD WINAPI windows_worker(void *unused) {
+    (void)unused;
+    do {
+        MEMORYSTATUSEX m = {0}; m.dwLength = sizeof m;
+        BOOL valid = GlobalMemoryStatusEx(&m);
+        mm_memory sample = {m.ullTotalPhys,m.ullAvailPhys};
+        EnterCriticalSection(&app.lock);
+        app.windows_ok = valid && mm_memory_valid(sample);
+        if (app.windows_ok) { app.windows=sample; app.windows_at=GetTickCount64(); }
+        LeaveCriticalSection(&app.lock);
+        publish();
+    } while (WaitForSingleObject(app.stop,1000) == WAIT_TIMEOUT);
+    return 0;
+}
+static bool write_lease(uint64_t sequence) {
+    char text[128];
+    int length = snprintf(text,sizeof text,"%s %llu\n",app.lease_token,(unsigned long long)sequence);
+    HANDLE file = CreateFileW(app.lease_tmp,GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+                              NULL,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,NULL);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    DWORD written=0;
+    BOOL ok = WriteFile(file,text,(DWORD)length,&written,NULL);
+    CloseHandle(file);
+    if (!ok || written != (DWORD)length) { DeleteFileW(app.lease_tmp); return false; }
+    if (!MoveFileExW(app.lease_tmp,app.lease,MOVEFILE_REPLACE_EXISTING)) { DeleteFileW(app.lease_tmp); return false; }
+    return true;
+}
+static DWORD WINAPI file_worker(void *unused) {
+    (void)unused;
+    mm_tracker tracker; mm_reset(&tracker);
+    LONG generation=InterlockedCompareExchange(&app.generation,0,0);
+    uint64_t lease_number=0, next_lease=0;
+    do {
+        LONG current = InterlockedCompareExchange(&app.generation,0,0);
+        if (current != generation) { mm_reset(&tracker); generation=current; }
+        uint64_t now=GetTickCount64();
+        EnterCriticalSection(&app.lock); app.file_started=now; LeaveCriticalSection(&app.lock);
+        if (now >= next_lease) {
+            bool ok=write_lease(++lease_number);
+            EnterCriticalSection(&app.lock); app.lease_failed=!ok; LeaveCriticalSection(&app.lock);
+            next_lease=now+5000;
+        }
+        HANDLE file=CreateFileW(app.snapshot,GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+                                NULL,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,NULL);
+        if (file == INVALID_HANDLE_VALUE) {
+            DWORD error=GetLastError();
+            if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) {
+                if (tracker.baseline) tracker.status=MM_STALE;
+            } else tracker.status=MM_READ_ERROR;
+        } else {
+            char text[MM_MAX_SNAPSHOT+1]; DWORD bytes=0; LARGE_INTEGER size;
+            if (!GetFileSizeEx(file,&size) || size.QuadPart > MM_MAX_SNAPSHOT || size.QuadPart <= 0) {
+                tracker.status=MM_INVALID;
+            } else if (!ReadFile(file,text,sizeof text,&bytes,NULL)) {
+                tracker.status=MM_READ_ERROR;
+            } else {
+                mm_snapshot sample;
+                if (mm_parse_snapshot(text,bytes,&sample)) mm_observe(&tracker,&sample,GetTickCount64());
+                else tracker.status=MM_INVALID;
+            }
+            CloseHandle(file);
+        }
+        if (tracker.status == MM_OK || tracker.status == MM_WAITING) mm_expire(&tracker,GetTickCount64());
+        EnterCriticalSection(&app.lock);
+        if (generation == InterlockedCompareExchange(&app.generation,0,0)) app.tracker=tracker;
+        app.file_started=0;
+        LeaveCriticalSection(&app.lock);
+        publish();
+    } while (WaitForSingleObject(app.stop,1000) == WAIT_TIMEOUT);
+    DeleteFileW(app.lease);
+    DeleteFileW(app.lease_tmp);
+    return 0;
+}
+
+/* Run only WSL enumeration. No command ever enters or starts a distribution. */
+static int list_wsl(bool running, wchar_t *out, size_t capacity) {
+    wchar_t exe[MAX_PATH], command[MAX_PATH+100];
+    UINT length=GetSystemDirectoryW(exe,MAX_PATH);
+    if (!length || length+9 >= MAX_PATH) return -1;
+    wcscat(exe,L"\\wsl.exe");
+    if (GetFileAttributesW(exe)==INVALID_FILE_ATTRIBUTES) return -2;
+    swprintf(command,ARRAY_COUNT(command),L"\"%ls\" --list %ls --quiet",exe,running?L"--running":L"");
+    SECURITY_ATTRIBUTES sa={sizeof sa,NULL,TRUE};
+    HANDLE read_pipe=NULL,write_pipe=NULL,job=NULL,input=NULL;
+    PROCESS_INFORMATION process={0};
+    int result=-1;
+    if (!CreatePipe(&read_pipe,&write_pipe,&sa,0)) goto done;
+    if (!SetHandleInformation(read_pipe,HANDLE_FLAG_INHERIT,0)) goto done;
+    input=CreateFileW(L"NUL",GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,&sa,OPEN_EXISTING,0,NULL);
+    if (input==INVALID_HANDLE_VALUE) { input=NULL; goto done; }
+    job=CreateJobObjectW(NULL,NULL);
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits={0};
+    limits.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!job || !SetInformationJobObject(job,JobObjectExtendedLimitInformation,&limits,sizeof limits)) goto done;
+    STARTUPINFOW startup={0}; startup.cb=sizeof startup;
+    startup.dwFlags=STARTF_USESTDHANDLES|STARTF_USESHOWWINDOW;
+    startup.wShowWindow=SW_HIDE; startup.hStdOutput=write_pipe; startup.hStdError=write_pipe; startup.hStdInput=input;
+    if (!CreateProcessW(exe,command,NULL,NULL,TRUE,CREATE_NO_WINDOW|CREATE_SUSPENDED,NULL,NULL,&startup,&process)) goto done;
+    if (!AssignProcessToJobObject(job,process.hProcess)) {
+        TerminateProcess(process.hProcess,1); goto done;
+    }
+    ResumeThread(process.hThread);
+    CloseHandle(write_pipe); write_pipe=NULL;
+    unsigned char bytes[16384]; DWORD used=0;
+    uint64_t deadline=GetTickCount64()+2000;
+    for (;;) {
+        DWORD available=0,received=0;
+        if (!PeekNamedPipe(read_pipe,NULL,0,NULL,&available,NULL)) {
+            if (GetLastError()!=ERROR_BROKEN_PIPE) goto done;
+            available=0;
+        }
+        if (available) {
+            if (available > sizeof bytes-used) goto done;
+            if (!ReadFile(read_pipe,bytes+used,available,&received,NULL)) goto done;
+            used+=received;
+        }
+        if (WaitForSingleObject(process.hProcess,0)==WAIT_OBJECT_0) {
+            if (available) continue;
+            break;
+        }
+        if (GetTickCount64()>=deadline || WaitForSingleObject(app.stop,20)==WAIT_OBJECT_0) goto done;
+    }
+    DWORD code;
+    if (!GetExitCodeProcess(process.hProcess,&code) || code) goto done;
+    if (!used) { out[0]=0; result=0; goto done; }
+    if ((used>=2 && bytes[0]==0xff && bytes[1]==0xfe) ||
+        (used>=2 && used%2==0 && bytes[used-1]==0 && (bytes[used-2]=='\n'||bytes[used-2]=='\r'))) {
+        size_t offset=(bytes[0]==0xff&&bytes[1]==0xfe)?2:0;
+        size_t count=(used-offset)/2;
+        if ((used-offset)%2 || count>=capacity) goto done;
+        for (size_t i=0;i<count;++i) out[i]=(wchar_t)(bytes[offset+i*2] | (bytes[offset+i*2+1]<<8));
+        out[count]=0;
+    } else {
+        int count=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,(const char*)bytes,(int)used,out,(int)capacity-1);
+        if (!count) goto done;
+        out[count]=0;
+    }
+    result=0;
+done:
+    if (job) CloseHandle(job);
+    if (process.hProcess) { WaitForSingleObject(process.hProcess,1000); CloseHandle(process.hProcess); }
+    if (process.hThread) CloseHandle(process.hThread);
+    if (read_pipe) CloseHandle(read_pipe);
+    if (write_pipe) CloseHandle(write_pipe);
+    if (input) CloseHandle(input);
+    return result;
+}
+static bool contains_name(const wchar_t *list, const wchar_t *name) {
+    size_t wanted=wcslen(name);
+    while (*list) {
+        const wchar_t *end=wcschr(list,L'\n');
+        if (!end) end=list+wcslen(list);
+        const wchar_t *trim=end;
+        while (trim>list && (trim[-1]==L'\r'||trim[-1]==L' '||trim[-1]==L'\t')) --trim;
+        if ((size_t)(trim-list)==wanted && !_wcsnicmp(list,name,wanted)) return true;
+        list=*end?end+1:end;
+    }
+    return false;
+}
+static unsigned distro_version(const wchar_t *name) {
+    typedef HRESULT (WINAPI *get_config_fn)(PCWSTR,ULONG*,ULONG*,ULONG*,PSTR**,ULONG*);
+    HMODULE dll=LoadLibraryExW(L"wslapi.dll",NULL,LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!dll) return 0;
+    get_config_fn get_config=(get_config_fn)(void*)GetProcAddress(dll,"WslGetDistributionConfiguration");
+    ULONG version=0,uid=0,flags=0,count=0; PSTR *environment=NULL;
+    if (get_config) {
+        HRESULT hr=get_config(name,&version,&uid,&flags,&environment,&count);
+        if (FAILED(hr)) version=0;
+        if (environment) { for (ULONG i=0;i<count;++i) CoTaskMemFree(environment[i]); CoTaskMemFree(environment); }
+    }
+    FreeLibrary(dll);
+    return version;
+}
+static DWORD WINAPI discovery_worker(void *unused) {
+    (void)unused;
+    do {
+        EnterCriticalSection(&app.lock); bool healthy=app.tracker.status==MM_OK; LeaveCriticalSection(&app.lock);
+        if (!healthy) {
+            wchar_t names[8192];
+            enum discovery state=DISC_UNKNOWN;
+            int listed=list_wsl(false,names,ARRAY_COUNT(names));
+            if (listed==-2 || (listed==0 && !*names)) state=DISC_ABSENT;
+            else if (listed==0) {
+                if (!*app.distro) state=DISC_NO_SELECTION;
+                else if (!contains_name(names,app.distro)) state=DISC_ABSENT;
+                else if (distro_version(app.distro)==1) state=DISC_WSL1;
+                else if (list_wsl(true,names,ARRAY_COUNT(names))==0)
+                    state=contains_name(names,app.distro)?DISC_RUNNING:DISC_STOPPED;
+            }
+            EnterCriticalSection(&app.lock); app.discovery=state; LeaveCriticalSection(&app.lock);
+            publish();
+        }
+    } while (WaitForSingleObject(app.stop,30000)==WAIT_TIMEOUT);
+    return 0;
+}
+
+static int scale(int value) { return MulDiv(value,(int)app.dpi,96); }
+static void update_font(void) {
+    HFONT fresh=CreateFontW(-scale(15),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,
+                            OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
+    if (fresh) { if (app.font) DeleteObject(app.font); app.font=fresh; }
+}
+static void memory_line(wchar_t *out, size_t count, const wchar_t *label, mm_memory m) {
+    swprintf(out,count,L"%ls   %.2f / %.2f GiB   %.1f%%",label,
+             (double)(m.total-m.available)/1073741824.0,(double)m.total/1073741824.0,mm_percent(m));
+}
+static void refresh_text(void) {
+    wchar_t lines[2][256];
+    EnterCriticalSection(&app.lock);
+    mm_memory win=app.windows; bool win_ok=app.windows_ok;
+    uint64_t win_at=app.windows_at, file_started=app.file_started;
+    mm_tracker t=app.tracker; enum discovery d=app.discovery; bool lease_failed=app.lease_failed;
+    LeaveCriticalSection(&app.lock);
+    uint64_t now=GetTickCount64();
+    if (win_ok && now-win_at<3000) memory_line(lines[0],256,L"Windows",win);
+    else wcscpy(lines[0],L"Windows   —   采样失败或数据过期");
+    if (t.status==MM_OK || t.status==MM_WAITING) mm_expire(&t,now);
+    if (file_started && now-file_started>2000) {
+        if (app.threads[1]) CancelSynchronousIo(app.threads[1]);
+        t.status=MM_READ_ERROR;
+    }
+    if (lease_failed) wcscpy(lines[1],L"WSL   —   采集会话文件写入失败");
+    else if (t.status==MM_OK) memory_line(lines[1],256,L"WSL",t.sample.memory);
+    else if (t.status==MM_INVALID) wcscpy(lines[1],L"WSL   —   采样文件格式错误");
+    else if (t.status==MM_READ_ERROR) wcscpy(lines[1],L"WSL   —   文件读取失败或超时");
+    else if (t.status==MM_UNSUPPORTED || d==DISC_WSL1) wcscpy(lines[1],L"WSL   —   WSL 1 暂不支持");
+    else if (d==DISC_ABSENT) wcscpy(lines[1],L"WSL   —   未安装或发行版未注册");
+    else if (d==DISC_STOPPED) wcscpy(lines[1],L"WSL   —   发行版未运行");
+    else if (t.status==MM_STALE) {
+        swprintf(lines[1],256,L"WSL   —   数据过期（%llu 秒未更新）",(unsigned long long)((now-t.observed_at)/1000));
+    } else wcscpy(lines[1],L"WSL   —   等待采集脚本更新");
+    if (wcscmp(lines[0],app.lines[0]) || wcscmp(lines[1],app.lines[1])) {
+        wcscpy(app.lines[0],lines[0]); wcscpy(app.lines[1],lines[1]);
+        wchar_t title[640]; swprintf(title,640,L"Memory Monitor " L"%hs" L" | %ls | %ls",MM_VERSION,lines[0],lines[1]);
+        SetWindowTextW(app.window,title);
+        InvalidateRect(app.window,NULL,FALSE);
+    }
+}
+static void keep_visible(HWND window) {
+    RECT r; GetWindowRect(window,&r);
+    HMONITOR monitor=MonitorFromRect(&r,MONITOR_DEFAULTTONEAREST);
+    MONITORINFO info={0}; info.cbSize=sizeof info;
+    if (!GetMonitorInfoW(monitor,&info)) return;
+    int width=r.right-r.left,height=r.bottom-r.top,x=r.left,y=r.top;
+    if (x+width>info.rcWork.right) x=info.rcWork.right-width;
+    if (y+height>info.rcWork.bottom) y=info.rcWork.bottom-height;
+    if (x<info.rcWork.left) x=info.rcWork.left;
+    if (y<info.rcWork.top) y=info.rcWork.top;
+    SetWindowPos(window,HWND_TOPMOST,x,y,0,0,SWP_NOSIZE|SWP_NOACTIVATE);
+}
+static void save_position(HWND window) {
+    RECT r; wchar_t text[32];
+    if (!GetWindowRect(window,&r)) return;
+    swprintf(text,32,L"%ld",r.left); WritePrivateProfileStringW(L"window",L"x",text,app.config);
+    swprintf(text,32,L"%ld",r.top); WritePrivateProfileStringW(L"window",L"y",text,app.config);
+}
+static LRESULT CALLBACK window_proc(HWND window, UINT msg, WPARAM w, LPARAM l) {
+    switch(msg) {
+    case WM_CREATE: app.window=window; return 0;
+    case WM_SAMPLE: case WM_TIMER: refresh_text(); return 0;
+    case WM_PAINT: {
+        PAINTSTRUCT ps; HDC dc=BeginPaint(window,&ps);
+        RECT rect; GetClientRect(window,&rect);
+        FillRect(dc,&rect,GetSysColorBrush(COLOR_WINDOW));
+        HFONT old=SelectObject(dc,app.font);
+        SetBkMode(dc,TRANSPARENT); SetTextColor(dc,GetSysColor(COLOR_WINDOWTEXT));
+        for (int i=0;i<2;++i) {
+            RECT line={scale(10),scale(7+i*26),rect.right-scale(8),scale(32+i*26)};
+            DrawTextW(dc,app.lines[i],-1,&line,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX);
+        }
+        SelectObject(dc,old); EndPaint(window,&ps); return 0;
+    }
+    case WM_ERASEBKGND: return 1;
+    case WM_NCHITTEST: return HTCAPTION;
+    case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
+    case WM_NCRBUTTONUP: case WM_CONTEXTMENU: {
+        POINT point; GetCursorPos(&point);
+        HMENU menu=CreatePopupMenu();
+        AppendMenuW(menu,MF_STRING,ID_ABOUT,L"使用说明");
+        AppendMenuW(menu,MF_SEPARATOR,0,NULL);
+        AppendMenuW(menu,MF_STRING,ID_EXIT,L"退出");
+        SetForegroundWindow(window);
+        UINT chosen=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,point.x,point.y,0,window,NULL);
+        DestroyMenu(menu);
+        if (chosen==ID_EXIT) PostMessageW(window,WM_CLOSE,0,0);
+        else if (chosen==ID_ABOUT) MessageBoxW(window,
+            L"显示：已用 / 总量 GiB · 百分比\n拖动窗口移动；右键菜单退出。\n\nWSL 脚本每 5 秒发布快照，15 秒未更新即过期。\n关闭窗口后采集脚本自动退出。\n再次启动采集请从已运行的 WSL 执行 scripts/start.sh。\n\n预览版：未注册服务或开机启动。",L"内存监控悬浮窗",MB_OK);
+        return 0;
+    }
+    case WM_EXITSIZEMOVE: keep_visible(window); save_position(window); return 0;
+    case WM_DISPLAYCHANGE: keep_visible(window); return 0;
+    case WM_DPICHANGED: {
+        app.dpi=HIWORD(w); update_font(); RECT *r=(RECT*)l;
+        SetWindowPos(window,HWND_TOPMOST,r->left,r->top,scale(410),scale(68),SWP_NOACTIVATE);
+        keep_visible(window); InvalidateRect(window,NULL,FALSE); return 0;
+    }
+    case WM_POWERBROADCAST:
+        if (w==PBT_APMRESUMEAUTOMATIC || w==PBT_APMRESUMESUSPEND || w==PBT_APMSUSPEND) {
+            InterlockedIncrement(&app.generation);
+            EnterCriticalSection(&app.lock); mm_reset(&app.tracker); app.windows_ok=false; app.discovery=DISC_UNKNOWN; LeaveCriticalSection(&app.lock);
+            if (app.threads[1]) CancelSynchronousIo(app.threads[1]);
+            refresh_text();
+        }
+        return TRUE;
+    case WM_CLOSE: save_position(window); DestroyWindow(window); return 0;
+    case WM_DESTROY:
+        KillTimer(window,1); SetEvent(app.stop);
+        for (int i=0;i<3;++i) if (app.threads[i]) CancelSynchronousIo(app.threads[i]);
+        PostQuitMessage(0); return 0;
+    default: return DefWindowProcW(window,msg,w,l);
+    }
+}
+static bool configure(int count, wchar_t **args) {
+    wchar_t exe[PATH_CAP];
+    DWORD length=GetModuleFileNameW(NULL,exe,PATH_CAP);
+    if (!length || length>=PATH_CAP) return false;
+    wchar_t *slash=wcsrchr(exe,L'\\'); if (!slash) return false; *slash=0;
+    if (!join_path(app.data_dir,exe,L"data")) return false;
+    for (int i=1;i<count;++i) {
+        if (!wcscmp(args[i],L"--data-dir") && i+1<count) {
+            if (wcslen(args[++i])>=PATH_CAP-64) return false;
+            wcscpy(app.data_dir,args[i]);
+        } else if (!wcscmp(args[i],L"--distro") && i+1<count) {
+            if (wcslen(args[++i])>=ARRAY_COUNT(app.distro)) return false;
+            wcscpy(app.distro,args[i]);
+        } else return false;
+    }
+    /* Local drive paths only: never access a UNC path that could start WSL. */
+    if (wcslen(app.data_dir)<3 || app.data_dir[1]!=L':' || app.data_dir[2]!=L'\\') return false;
+    wchar_t root[]={app.data_dir[0],L':',L'\\',0};
+    UINT type=GetDriveTypeW(root);
+    if (type!=DRIVE_FIXED && type!=DRIVE_REMOVABLE) return false;
+    if (!CreateDirectoryW(app.data_dir,NULL) && GetLastError()!=ERROR_ALREADY_EXISTS) return false;
+    if (!join_path(app.snapshot,app.data_dir,L"wsl.snapshot") || !join_path(app.lease,app.data_dir,L"viewer.lease") ||
+        !join_path(app.lease_tmp,app.data_dir,L".viewer-lease.tmp") || !join_path(app.config,app.data_dir,L"window.ini")) return false;
+    wchar_t normalized[PATH_CAP];
+    DWORD full_length=GetFullPathNameW(app.data_dir,PATH_CAP,normalized,NULL);
+    if (!full_length || full_length>=PATH_CAP) return false;
+    CharLowerBuffW(normalized,(DWORD)wcslen(normalized));
+    uint64_t hash=14695981039346656037ULL;
+    for (const wchar_t *p=normalized;*p;++p) hash=(hash^(uint64_t)*p)*1099511628211ULL;
+    wchar_t name[80]; swprintf(name,80,L"Local\\MemoryMonitor-%016llx",(unsigned long long)hash);
+    app.mutex=CreateMutexW(NULL,TRUE,name);
+    if (!app.mutex) return false;
+    if (GetLastError()==ERROR_ALREADY_EXISTS) { app.duplicate=true; return false; }
+    if (!*app.distro) GetPrivateProfileStringW(L"collector",L"distribution",L"",app.distro,256,app.config);
+    else WritePrivateProfileStringW(L"collector",L"distribution",app.distro,app.config);
+    LARGE_INTEGER counter; QueryPerformanceCounter(&counter);
+    snprintf(app.lease_token,sizeof app.lease_token,"%lu-%llu",GetCurrentProcessId(),(unsigned long long)counter.QuadPart);
+    return true;
+}
+int WINAPI wWinMain(HINSTANCE instance,HINSTANCE previous,LPWSTR command,int show) {
+    (void)previous; (void)command; (void)show;
+    int count=0; wchar_t **args=CommandLineToArgvW(GetCommandLineW(),&count);
+    if (!args || !configure(count,args)) {
+        if (args) LocalFree(args);
+        if (app.duplicate) { CloseHandle(app.mutex); return 3; }
+        MessageBoxW(NULL,L"无法启动：请检查本地目录权限、启动参数，或是否已有窗口正在使用此目录。",L"Memory Monitor",MB_ICONERROR);
+        if (app.mutex) CloseHandle(app.mutex);
+        return 1;
+    }
+    LocalFree(args);
+    InitializeCriticalSection(&app.lock); mm_reset(&app.tracker);
+    app.stop=CreateEventW(NULL,TRUE,FALSE,NULL);
+    if (!app.stop) return 1;
+    app.dpi=GetDpiForSystem(); update_font();
+    WNDCLASSW wc={0}; wc.lpfnWndProc=window_proc; wc.hInstance=instance;
+    wc.hCursor=LoadCursorW(NULL,IDC_ARROW); wc.lpszClassName=L"MemoryMonitorWindow";
+    if (!RegisterClassW(&wc)) return 1;
+    RECT work; SystemParametersInfoW(SPI_GETWORKAREA,0,&work,0);
+    int x=(int)GetPrivateProfileIntW(L"window",L"x",work.right-scale(430),app.config);
+    int y=(int)GetPrivateProfileIntW(L"window",L"y",work.top+scale(30),app.config);
+    HWND window=CreateWindowExW(WS_EX_TOPMOST|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,wc.lpszClassName,L"Memory Monitor",
+                                WS_POPUP|WS_BORDER,x,y,scale(410),scale(68),NULL,NULL,instance,NULL);
+    if (!window) return 1;
+    app.dpi=GetDpiForWindow(window); update_font();
+    SetWindowPos(window,HWND_TOPMOST,0,0,scale(410),scale(68),SWP_NOMOVE|SWP_NOACTIVATE);
+    keep_visible(window); refresh_text();
+    ShowWindow(window,SW_SHOWNOACTIVATE); UpdateWindow(window); SetTimer(window,1,1000,NULL);
+    app.threads[0]=CreateThread(NULL,0,windows_worker,NULL,0,NULL);
+    app.threads[1]=CreateThread(NULL,0,file_worker,NULL,0,NULL);
+    app.threads[2]=CreateThread(NULL,0,discovery_worker,NULL,0,NULL);
+    if (!app.threads[0] || !app.threads[1] || !app.threads[2]) PostMessageW(window,WM_CLOSE,0,0);
+    MSG message;
+    while (GetMessageW(&message,NULL,0,0)>0) { TranslateMessage(&message); DispatchMessageW(&message); }
+    bool clean=true;
+    for (int i=0;i<3;++i) if (app.threads[i]) {
+        if (WaitForSingleObject(app.threads[i],3000)!=WAIT_OBJECT_0) clean=false;
+        CloseHandle(app.threads[i]);
+    }
+    /* A broken local filesystem cannot strand the UI. Process exit closes any remaining handles;
+       the Linux collector also stops when its lease ceases to advance. Never kill a WSL instance. */
+    if (!clean) ExitProcess(2);
+    CloseHandle(app.stop); ReleaseMutex(app.mutex); CloseHandle(app.mutex);
+    if (app.font) DeleteObject(app.font);
+    DeleteCriticalSection(&app.lock);
+    return 0;
+}

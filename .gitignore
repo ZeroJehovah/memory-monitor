@@ -16,7 +16,11 @@ obj/
 
 # Runtime and local data
 local/
+data/
 logs/
+*.snapshot
+*.lease
+*.pid
 *.log
 *.tmp
 *.bak
