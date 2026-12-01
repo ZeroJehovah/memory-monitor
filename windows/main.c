@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <wchar.h>
 #include "metrics.h"
+#include "resource.h"
 #include "version.h"
 
 #define WM_SAMPLE (WM_APP + 1)
@@ -29,6 +30,8 @@ typedef struct {
     wchar_t data_dir[PATH_CAP], snapshot[PATH_CAP], lease[PATH_CAP], lease_tmp[PATH_CAP];
     wchar_t config[PATH_CAP], distro[256];
     char lease_token[65];
+    HINSTANCE instance;
+    HICON icons[2];
     HFONT font;
     UINT dpi;
     wchar_t lines[2][256];
@@ -242,8 +245,26 @@ static void update_font(void) {
                             OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
     if (fresh) { if (app.font) DeleteObject(app.font); app.font=fresh; }
 }
-static void memory_line(wchar_t *out, size_t count, const wchar_t *label, mm_memory m) {
-    swprintf(out,count,L"%ls   %.2f / %.2f GiB   %.1f%%",label,
+static bool update_icons(void) {
+    HICON fresh[2]={
+        (HICON)LoadImageW(app.instance,MAKEINTRESOURCEW(IDR_WINDOWS_ICON),IMAGE_ICON,
+                          scale(20),scale(20),LR_DEFAULTCOLOR),
+        (HICON)LoadImageW(app.instance,MAKEINTRESOURCEW(IDR_UBUNTU_ICON),IMAGE_ICON,
+                          scale(20),scale(20),LR_DEFAULTCOLOR)
+    };
+    if (!fresh[0] || !fresh[1]) {
+        if (fresh[0]) DestroyIcon(fresh[0]);
+        if (fresh[1]) DestroyIcon(fresh[1]);
+        return false;
+    }
+    for (size_t i=0;i<ARRAY_COUNT(app.icons);++i) {
+        if (app.icons[i]) DestroyIcon(app.icons[i]);
+        app.icons[i]=fresh[i];
+    }
+    return true;
+}
+static void memory_line(wchar_t *out, size_t count, mm_memory m) {
+    swprintf(out,count,L"%.2f / %.2f GiB   %.1f%%",
              (double)(m.total-m.available)/1073741824.0,(double)m.total/1073741824.0,mm_percent(m));
 }
 static void refresh_text(void) {
@@ -254,26 +275,27 @@ static void refresh_text(void) {
     mm_tracker t=app.tracker; enum discovery d=app.discovery; bool lease_failed=app.lease_failed;
     LeaveCriticalSection(&app.lock);
     uint64_t now=GetTickCount64();
-    if (win_ok && now-win_at<3000) memory_line(lines[0],256,L"Windows",win);
-    else wcscpy(lines[0],L"Windows   —   采样失败或数据过期");
+    if (win_ok && now-win_at<3000) memory_line(lines[0],256,win);
+    else wcscpy(lines[0],L"—   采样失败或数据过期");
     if (t.status==MM_OK || t.status==MM_WAITING) mm_expire(&t,now);
     if (file_started && now-file_started>2000) {
         if (app.threads[1]) CancelSynchronousIo(app.threads[1]);
         t.status=MM_READ_ERROR;
     }
-    if (lease_failed) wcscpy(lines[1],L"WSL   —   采集会话文件写入失败");
-    else if (t.status==MM_OK) memory_line(lines[1],256,L"WSL",t.sample.memory);
-    else if (t.status==MM_INVALID) wcscpy(lines[1],L"WSL   —   采样文件格式错误");
-    else if (t.status==MM_READ_ERROR) wcscpy(lines[1],L"WSL   —   文件读取失败或超时");
-    else if (t.status==MM_UNSUPPORTED || d==DISC_WSL1) wcscpy(lines[1],L"WSL   —   WSL 1 暂不支持");
-    else if (d==DISC_ABSENT) wcscpy(lines[1],L"WSL   —   未安装或发行版未注册");
-    else if (d==DISC_STOPPED) wcscpy(lines[1],L"WSL   —   发行版未运行");
+    if (lease_failed) wcscpy(lines[1],L"—   采集会话文件写入失败");
+    else if (t.status==MM_OK) memory_line(lines[1],256,t.sample.memory);
+    else if (t.status==MM_INVALID) wcscpy(lines[1],L"—   采样文件格式错误");
+    else if (t.status==MM_READ_ERROR) wcscpy(lines[1],L"—   文件读取失败或超时");
+    else if (t.status==MM_UNSUPPORTED || d==DISC_WSL1) wcscpy(lines[1],L"—   WSL 1 暂不支持");
+    else if (d==DISC_ABSENT) wcscpy(lines[1],L"—   未安装或发行版未注册");
+    else if (d==DISC_STOPPED) wcscpy(lines[1],L"—   发行版未运行");
     else if (t.status==MM_STALE) {
-        swprintf(lines[1],256,L"WSL   —   数据过期（%llu 秒未更新）",(unsigned long long)((now-t.observed_at)/1000));
-    } else wcscpy(lines[1],L"WSL   —   等待采集脚本更新");
+        swprintf(lines[1],256,L"—   数据过期（%llu 秒未更新）",(unsigned long long)((now-t.observed_at)/1000));
+    } else wcscpy(lines[1],L"—   等待采集脚本更新");
     if (wcscmp(lines[0],app.lines[0]) || wcscmp(lines[1],app.lines[1])) {
         wcscpy(app.lines[0],lines[0]); wcscpy(app.lines[1],lines[1]);
-        wchar_t title[640]; swprintf(title,640,L"Memory Monitor " L"%hs" L" | %ls | %ls",MM_VERSION,lines[0],lines[1]);
+        wchar_t title[640];
+        swprintf(title,640,L"Memory Monitor %hs | Windows: %ls | WSL: %ls",MM_VERSION,lines[0],lines[1]);
         SetWindowTextW(app.window,title);
         InvalidateRect(app.window,NULL,FALSE);
     }
@@ -307,7 +329,9 @@ static LRESULT CALLBACK window_proc(HWND window, UINT msg, WPARAM w, LPARAM l) {
         HFONT old=SelectObject(dc,app.font);
         SetBkMode(dc,TRANSPARENT); SetTextColor(dc,GetSysColor(COLOR_WINDOWTEXT));
         for (int i=0;i<2;++i) {
-            RECT line={scale(10),scale(7+i*26),rect.right-scale(8),scale(32+i*26)};
+            RECT line={scale(40),scale(7+i*26),rect.right-scale(8),scale(32+i*26)};
+            DrawIconEx(dc,scale(10),scale(9+i*26),app.icons[i],scale(20),scale(20),
+                       0,NULL,DI_NORMAL);
             DrawTextW(dc,app.lines[i],-1,&line,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX);
         }
         SelectObject(dc,old); EndPaint(window,&ps); return 0;
@@ -332,7 +356,7 @@ static LRESULT CALLBACK window_proc(HWND window, UINT msg, WPARAM w, LPARAM l) {
     case WM_EXITSIZEMOVE: keep_visible(window); save_position(window); return 0;
     case WM_DISPLAYCHANGE: keep_visible(window); return 0;
     case WM_DPICHANGED: {
-        app.dpi=HIWORD(w); update_font(); RECT *r=(RECT*)l;
+        app.dpi=HIWORD(w); update_font(); update_icons(); RECT *r=(RECT*)l;
         SetWindowPos(window,HWND_TOPMOST,r->left,r->top,scale(410),scale(68),SWP_NOACTIVATE);
         keep_visible(window); InvalidateRect(window,NULL,FALSE); return 0;
     }
@@ -405,7 +429,11 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE previous,LPWSTR command,int sho
     InitializeCriticalSection(&app.lock); mm_reset(&app.tracker);
     app.stop=CreateEventW(NULL,TRUE,FALSE,NULL);
     if (!app.stop) return 1;
-    app.dpi=GetDpiForSystem(); update_font();
+    app.instance=instance; app.dpi=GetDpiForSystem(); update_font();
+    if (!update_icons()) {
+        MessageBoxW(NULL,L"无法加载内嵌的 Windows 和 Ubuntu 图标。",L"Memory Monitor",MB_ICONERROR);
+        return 1;
+    }
     WNDCLASSW wc={0}; wc.lpfnWndProc=window_proc; wc.hInstance=instance;
     wc.hCursor=LoadCursorW(NULL,IDC_ARROW); wc.lpszClassName=L"MemoryMonitorWindow";
     if (!RegisterClassW(&wc)) return 1;
@@ -415,7 +443,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE previous,LPWSTR command,int sho
     HWND window=CreateWindowExW(WS_EX_TOPMOST|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,wc.lpszClassName,L"Memory Monitor",
                                 WS_POPUP|WS_BORDER,x,y,scale(410),scale(68),NULL,NULL,instance,NULL);
     if (!window) return 1;
-    app.dpi=GetDpiForWindow(window); update_font();
+    app.dpi=GetDpiForWindow(window); update_font(); update_icons();
     SetWindowPos(window,HWND_TOPMOST,0,0,scale(410),scale(68),SWP_NOMOVE|SWP_NOACTIVATE);
     keep_visible(window); refresh_text();
     ShowWindow(window,SW_SHOWNOACTIVATE); UpdateWindow(window); SetTimer(window,1,1000,NULL);
@@ -435,6 +463,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE previous,LPWSTR command,int sho
     if (!clean) ExitProcess(2);
     CloseHandle(app.stop); ReleaseMutex(app.mutex); CloseHandle(app.mutex);
     if (app.font) DeleteObject(app.font);
+    for (size_t i=0;i<ARRAY_COUNT(app.icons);++i) if (app.icons[i]) DestroyIcon(app.icons[i]);
     DeleteCriticalSection(&app.lock);
     return 0;
 }

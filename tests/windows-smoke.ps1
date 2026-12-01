@@ -37,29 +37,29 @@ try {
  $passed.Add('startup and lease')
  Sample 1
  Start-Sleep -Seconds 2
- if ((Title) -match 'WSL   2.00 / 8.00') { throw 'Old first sample was marked live' }
+ if ((Title) -match 'WSL: 2\.00 / 8\.00') { throw 'Old first sample was marked live' }
  Sample 2
- Wait-For { (Title) -match 'WSL   2.00 / 8.00 GiB   25.0%' }
+ Wait-For { (Title) -match 'WSL: 2\.00 / 8\.00 GiB   25\.0%' }
  $passed.Add('freshness baseline and formula')
  $duplicate=Start-Process -FilePath $Exe -ArgumentList ('--data-dir "'+$directory+'"') -PassThru
  if (-not $duplicate.WaitForExit(5000) -or $duplicate.ExitCode-ne 3) { throw 'Single instance failed' }
  $duplicate.Dispose(); $passed.Add('duplicate viewer exits without changing lease')
  Wait-For { (Title) -match ([char]0x8fc7+[string][char]0x671f) } 20
- if ((Title) -notmatch 'Windows   [0-9]') { throw 'Windows updates stopped with WSL' }
+ if ((Title) -notmatch 'Windows: [0-9]') { throw 'Windows updates stopped with WSL' }
  $passed.Add('stale data and independent Windows sampling')
  Sample 3
- Wait-For { (Title) -match 'WSL   2.00 / 8.00' }
+ Wait-For { (Title) -match 'WSL: 2\.00 / 8\.00' }
  $passed.Add('recovery after stale data')
  [IO.File]::WriteAllText((Join-Path $directory 'wsl.snapshot'),"format=1`n",(New-Object Text.UTF8Encoding($false)))
  Wait-For { (Title) -match ([char]0x683c+[string][char]0x5f0f) }
  Sample 4
- Wait-For { (Title) -match 'WSL   2.00 / 8.00' }
+ Wait-For { (Title) -match 'WSL: 2\.00 / 8\.00' }
  $passed.Add('malformed snapshot and recovery')
  [void][MonitorTestNative]::SendMessage($viewer.MainWindowHandle,0x218,[IntPtr]0x12,[IntPtr]::Zero)
  Start-Sleep -Seconds 2
- if ((Title) -match 'WSL   2.00 / 8.00') { throw 'Resume reused stale baseline' }
+ if ((Title) -match 'WSL: 2\.00 / 8\.00') { throw 'Resume reused stale baseline' }
  Sample 5
- Wait-For { (Title) -match 'WSL   2.00 / 8.00' }
+ Wait-For { (Title) -match 'WSL: 2\.00 / 8\.00' }
  $passed.Add('simulated resume invalidates cached sample')
  [void][MonitorTestNative]::SetWindowPos($viewer.MainWindowHandle,[IntPtr]::Zero,-30000,-30000,0,0,0x15)
  [void][MonitorTestNative]::SendMessage($viewer.MainWindowHandle,0x7e,[IntPtr]::Zero,[IntPtr]::Zero)

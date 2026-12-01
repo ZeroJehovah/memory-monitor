@@ -9,7 +9,7 @@ read -r version < "$repo/VERSION"
 [[ $version =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] || exit 1
 printf '#define MM_VERSION "%s"\n#define MM_VERSION_NUM %s,%s,%s,0\n' \
     "$version" "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" > "$build/version.h"
-"$toolchain/bin/x86_64-w64-mingw32-windres" -I "$build" -I "$repo/windows" \
+"$toolchain/bin/x86_64-w64-mingw32-windres" -I "$build" -I "$repo/windows" -I "$repo/assets/icons" \
     "$repo/windows/app.rc" -O coff -o "$build/resource.o"
 "$toolchain/bin/x86_64-w64-mingw32-clang" -std=c17 -Os -Wall -Wextra -Werror \
     -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -I "$build" -I "$repo/core" \
