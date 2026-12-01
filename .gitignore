@@ -1,0 +1,38 @@
+# Build outputs and toolchain caches
+build/
+dist/
+artifacts/
+bin/
+obj/
+.cache/
+.toolchains/
+*.exe
+*.dll
+*.pdb
+*.obj
+*.o
+*.a
+*.lib
+
+# Runtime and local data
+local/
+logs/
+*.log
+*.tmp
+*.bak
+*.dmp
+*.ini
+*.local.json
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+
+# Editor and OS files
+.vs/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+Desktop.ini
