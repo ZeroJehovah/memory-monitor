@@ -33,6 +33,16 @@ foreach ($rowId in 'WinRow','WslRow') {
     if (!$row -or !$row.Current.Name.Trim() -or !$bounds.Contains($row.Current.BoundingRectangle)) {
         throw "Missing or clipped row: $rowId"
     }
+    $line = $row.Current.Name
+    if ($line -cnotmatch '^(?:[0-9]+\.[0-9]/[0-9]+\.[0-9]G [0-9]+\.[0-9]%|-/- -)$') {
+        throw "Unexpected taskbar separators or spacing in $rowId"
+    }
+    # The font is monospaced. UIA rounds each transformed edge to physical pixels.
+    $digitWidth = $row.Current.BoundingRectangle.Width / $line.Length
+    $rightGap = $bounds.Right - $row.Current.BoundingRectangle.Right
+    if ([Math]::Abs($digitWidth - $rightGap) -gt 2) {
+        throw "Expected one digit of padding after $rowId"
+    }
 }
 if ($RequireOverflow -and !$overflow) { throw 'Open more windows until the taskbar overflows' }
 if ($tray.Current.BoundingRectangle.Left -lt $bounds.Right) { throw 'Notification area overlaps the panel' }

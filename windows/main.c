@@ -11,17 +11,12 @@
 #include "resource.h"
 #include "version.h"
 
-#define ID_EXIT 100
-#define ID_ABOUT 101
+#include "taskbar-protocol.h"
+
 #define ID_THEME_DARK 102
 #define ID_SIZE_SMALL 103
 #define ID_SIZE_NORMAL 104
 #define ID_SIZE_LARGE 105
-#define ID_TASKBAR 106
-#define TASKBAR_ACK (WM_APP + 31)
-#define TASKBAR_MENU (WM_APP + 32)
-#define TASKBAR_CLASS L"MemoryMonitor.TaskbarFeed.1"
-#define TASKBAR_TICK L"MemoryMonitor.Tick.1"
 #define PATH_CAP 1024
 #define ARRAY_COUNT(a) (sizeof(a)/sizeof((a)[0]))
 enum discovery { DISC_UNKNOWN, DISC_RUNNING, DISC_STOPPED, DISC_ABSENT, DISC_WSL1, DISC_NO_SELECTION };
@@ -579,18 +574,14 @@ static void refresh_text(void) {
    the system-owned caption without sending a synchronous message to the UI. */
 static void publish_taskbar(void) {
     if (!app.feed) return;
-    int widths[FIELD_COUNT]={4,4,5};
-    for (int i=0;i<2;++i) for (int j=0;j<FIELD_COUNT;++j) {
-        int length=(int)wcslen(app.rows[i].values[j]);
-        if (length>widths[j]) widths[j]=length;
-    }
     wchar_t rows[2][128], caption[260], old[260];
     for (int i=0;i<2;++i) {
         const panel_row *r=&app.rows[i];
-        swprintf(rows[i],ARRAY_COUNT(rows[i]),L"%*ls / %*ls%ls %*ls%ls",
-                 widths[0],r->valid?r->values[0]:L"-",
-                 widths[1],r->valid?r->values[1]:L"-",r->valid?L" G":L"  ",
-                 widths[2],r->valid?r->values[2]:L"-",r->valid?L"%":L" ");
+        if (r->valid)
+            swprintf(rows[i],ARRAY_COUNT(rows[i]),L"%ls/%lsG %ls%%",
+                     r->values[0],r->values[1],r->values[2]);
+        else
+            wcscpy(rows[i],L"-/- -");
     }
     swprintf(caption,ARRAY_COUNT(caption),L"%ls\n%ls",rows[0],rows[1]);
     GetWindowTextW(app.feed,old,ARRAY_COUNT(old));
@@ -608,9 +599,10 @@ static LRESULT CALLBACK feed_proc(HWND hwnd,UINT msg,WPARAM w,LPARAM l) {
         }
         return 0;
     }
-    if (msg==TASKBAR_MENU && app.feed==hwnd && app.taskbar_ack &&
+    if (msg==TASKBAR_COMMAND && (w==ID_TASKBAR || w==ID_ABOUT || w==ID_EXIT) &&
+        app.feed==hwnd && app.taskbar_ack &&
         GetTickCount64()-app.taskbar_ack<=3500) {
-        PostMessageW(app.window,WM_CONTEXTMENU,0,(LPARAM)-1);
+        PostMessageW(app.window,WM_COMMAND,w,0);
         return 0;
     }
     return DefWindowProcW(hwnd,msg,w,l);

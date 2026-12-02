@@ -22,9 +22,11 @@
 
 ## 主任务栏显示
 
-可选 Windhawk 模组使用 Windows 11 主任务栏原有的 Grid 或 StackPanel，在通知区最前面加入 168 个逻辑像素宽的双行元素。在 Grid 中单设自动宽度列，退出后元素折叠，该列宽度归零。任务栏与桌面共用同一组格式化前的行数据。源码模板在 `taskbar/memory-monitor.wh.cpp.in`，构建时从 VERSION 和已授权的 SVG 生成独立的 `.wh.cpp`。任务栏宿主部分改自 GPL-3.0 项目 [Taskbar Disk Space Label](https://github.com/ramensoftware/windhawk-mods/blob/494cecad37227b5dc5cf0e112ee8bd91c350281b/mods/taskbar-disk-space-label.wh.cpp)，模组许可证见 [COPYING](taskbar/COPYING)，图标许可见 [LICENSE](assets/icons/LICENSE)。
+可选 Windhawk 模组使用 Windows 11 主任务栏原有的 Grid 或 StackPanel，在通知区最前面加入 150 个逻辑像素宽的双行元素。在 Grid 中单设自动宽度列，退出后元素折叠，该列宽度归零。任务栏与桌面共用同一组格式化前的行数据。源码模板在 `taskbar/memory-monitor.wh.cpp.in`，构建时从 VERSION、共享消息定义和已授权的 Ubuntu SVG 生成独立的 `.wh.cpp`。任务栏宿主部分改自 GPL-3.0 项目 [Taskbar Disk Space Label](https://github.com/ramensoftware/windhawk-mods/blob/494cecad37227b5dc5cf0e112ee8bd91c350281b/mods/taskbar-disk-space-label.wh.cpp)，模组许可证见 [COPYING](taskbar/COPYING)，图标许可见 [LICENSE](assets/icons/LICENSE)。
 
-勾选任务栏模式的查看器通过仅消息窗口 `MemoryMonitor.TaskbarFeed.1` 的标题发布两行文本，通过窗口属性发布单调时钟。模组每秒读取一次，3 秒无更新则折叠。面板完成布局后才向查看器确认当前心跳。确认中断约 4 秒后查看器重新显示悬浮窗。公开数据仅有两行文本和心跳，模组不读取磁盘快照、不另做采集。右键菜单由原查看器提供。
+勾选任务栏模式的查看器通过仅消息窗口 `MemoryMonitor.TaskbarFeed.2` 的标题发布两行文本，通过窗口属性发布单调时钟。模组每秒读取一次，3 秒无更新则折叠。面板完成布局后才向查看器确认当前心跳。确认中断约 4 秒后查看器重新显示悬浮窗。公开数据仅有两行文本和心跳，模组不读取磁盘快照、不另做采集。任务栏面板用 XAML MenuFlyout 管理菜单焦点和关闭。查看器只接收用户选定的切换、说明或退出命令。
+
+任务栏两行从右边缘对齐，每行独立将已用和总量紧贴斜杠、总量紧贴 G，G 和百分比之间插入一个等宽字体空格。图标与读数之间、百分号右侧的边距均取当前字体一个数字的实际宽度。图标保持正方形，长数据和两行共用同一等比缩放。
 
 ## 指标契约
 
