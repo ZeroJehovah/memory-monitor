@@ -1,9 +1,9 @@
-#ifndef MEMORY_MONITOR_TASKBAR_OVERLAY_H
-#define MEMORY_MONITOR_TASKBAR_OVERLAY_H
+#ifndef MEMORY_MONITOR_TASKBAR_HOST_H
+#define MEMORY_MONITOR_TASKBAR_HOST_H
 
+#include <windows.h>
 #include <stdbool.h>
 
-#define MM_TASKBAR_CLASS L"MemoryMonitorTaskbarWindow"
 #define MM_TASKBAR_VALUE_CAP 24
 
 typedef enum {
@@ -22,9 +22,10 @@ typedef struct {
 
 typedef void (*mm_taskbar_command_fn)(mm_taskbar_command command, void *context);
 
-void mm_taskbar_overlay_start(mm_taskbar_command_fn command, void *context);
-bool mm_taskbar_overlay_update(const mm_taskbar_row rows[2]);
-void mm_taskbar_overlay_hide(void);
-void mm_taskbar_overlay_shutdown(void);
+void mm_taskbar_host_start(mm_taskbar_command_fn command, void *context,
+                           const wchar_t *symbol_root);
+bool mm_taskbar_host_update(const mm_taskbar_row rows[2]);
+void mm_taskbar_host_hide(void);
+void mm_taskbar_host_shutdown(void);
 
 #endif

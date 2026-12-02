@@ -1,6 +1,6 @@
 # Memory Monitor / 内存监控悬浮窗
 
-Windows 原生内存监控悬浮窗，以 Windows 徽标和 Ubuntu 徽标标识两行数据，分别显示 Windows 与 WSL 2 内部的「已用 / 总量 G · 百分比」，均保留一位小数。静态单色图标嵌入 EXE；C17 + Win32 + GDI，不引入额外的运行时 UI 或图像库，轻量优先。
+Windows 原生内存监控悬浮窗，以 Windows 徽标和 Ubuntu 徽标标识两行数据，分别显示 Windows 与 WSL 2 内部的「已用 / 总量 G · 百分比」，均保留一位小数。主程序使用 C17 + Win32 + GDI；任务栏模式由随程序分发的 `MemoryMonitorTaskbar.dll` 注入 Explorer，并沿用原生 XAML 布局。运行时不依赖 Windhawk、服务或常驻 helper。
 
 **当前预览版支持 Windows 悬浮窗和主任务栏两种显示方式。** 实机验证及未完成项见下文；版本唯一来源为 [VERSION](VERSION)。
 
@@ -31,33 +31,40 @@ Windows 和 WSL 每秒采样一次。窗口每秒取两边最新的有效数据�
 
 在 Windows 11 x64 上，任务栏模式会将两行读数固定显示在主屏通知区域左侧。启动监控后，右键勾选「在任务栏显示」。面板出现后悬浮窗自动隐藏。在任务栏读数上右键选择「切换到悬浮窗」可恢复悬浮窗，选择「退出」会关闭面板和程序。点击菜单外或按 Esc 可关闭菜单。读数采用 `21.4/27.7G 77.4%` 这样的格式，上下两行的图标对齐，已用量、总量和百分比三列各自按小数点对齐。短数值在列内靠右，图标与数值列之间、百分号右侧各留一个数字宽。面板使用任务栏背景透明效果并跟随系统亮暗主题，悬浮窗保留自己的主题、尺寸和位置。
 
-任务栏面板由 `MemoryMonitor.exe` 自己创建，不需要 Windhawk、Explorer 注入、DLL、服务或额外 UI 运行时。面板和隐藏的鼠标命中层都以主任务栏为 owner，监视器退出时会一并销毁。资源管理器重启后，主进程会重新查找主任务栏并恢复面板；恢复期间会自动显示悬浮窗。
+任务栏模式不使用 Windhawk 的进程、DLL、helper 或便携目录。`MemoryMonitor.exe` 通过远程内存写入和 `NtCreateThreadEx` 在 `explorer.exe` 中装载自己的 `MemoryMonitorTaskbar.dll`，再调用 DLL 内的启动和停止导出。DLL 在 Explorer 的任务栏 UI 线程上向 `SystemTrayFrameGrid` 插入一列，保留旧模组的实际重排效果：面板占 150 个逻辑像素，任务按钮和托盘内容分别让出空间。
 
-Windows 11 没有公开 API 允许普通应用参与 Explorer 任务栏的内部布局。因此原生面板固定贴在通知区域左侧，但不会强制任务栏按钮为它让出 150 个逻辑像素；任务按钮极端拥挤时，最右侧按钮可能被面板覆盖。若要求 Explorer 自身重排，仍必须注入 Explorer，本实现有意不这样做。
+面板、两行读数、高占用红色、容量缩放和 `MenuFlyout` 菜单均位于 Explorer 的 XAML 树中。主程序退出或切回悬浮窗时会先移除面板和列，再卸载 DLL；主程序异常退出时，Explorer 内的 watchdog 会发现 feed 消失，清理 XAML 后自行卸载。资源管理器重启后，主进程会重新注入并恢复面板；恢复期间自动显示悬浮窗。
+
+注入后的 DLL 内存会计入 Explorer 的资源口径。`scripts/measure-injected.ps1` 会同时记录主进程、Explorer 基线、注入期间均值和卸载后数值，避免把 Explorer 增量误算成主进程占用。
+
+任务栏宿主和面板源自 Taskbar Disk Space Label 的 GPL-3.0 实现，随构建产物附带 `licenses/GPL-3.0.txt`。
 
 ## 构建与测试
 
-已验证构建环境为 Ubuntu 24.04 x64、Bash、curl、tar、xz-utils、sha256sum、Python 3；Linux 核心测试还需要 GCC，脚本集成测试需要 Python 3。运行采集只需要 Bash 4.4+、util-linux 的 `flock`、`setsid`、coreutils 的 `mv`、`sleep`、`rm` 及 WSL 自带的互操作支持。
+已验证构建环境为 Ubuntu 24.04 x64、Bash、curl、tar、xz-utils、sha256sum、Python 3；Linux 核心测试还需要 GCC。任务栏 DLL 还需要 C++/WinRT projection headers，构建目录中必须存在 `winrt/Windows.UI.Xaml.h`。运行采集只需要 Bash 4.4+、util-linux 的 `flock`、`setsid`、coreutils 的 `mv`、`sleep`、`rm` 及 WSL 自带的互操作支持。
 
 ```bash
+export MEMORY_MONITOR_WINRT_INCLUDE=/path/to/cppwinrt/include
 bash scripts/test.sh
 bash scripts/build.sh
 python3 tests/collector-lifecycle.py  # 在已经运行的 WSL 中执行
 ```
 
-构建脚本下载并校验固定版本 `llvm-mingw 20261117` 的 UCRT x64 工具链，缓存在 `${XDG_CACHE_HOME:-$HOME/.cache}/memory-monitor`，不安装系统软件。依赖用途、版本和 SHA-256 在 [toolchain.sh](scripts/toolchain.sh)；也可用 `MEMORY_MONITOR_TOOLCHAIN_CACHE` 指定缓存目录。Windows 运行依赖操作系统已有 DLL/UCRT，不需要额外 UI 或语言运行时。
+构建脚本下载并校验固定版本 `llvm-mingw 20261117` 的 UCRT x64 工具链，缓存在 `${XDG_CACHE_HOME:-$HOME/.cache}/memory-monitor`，不安装系统软件。依赖用途、版本和 SHA-256 在 [toolchain.sh](scripts/toolchain.sh)；也可用 `MEMORY_MONITOR_TOOLCHAIN_CACHE` 指定缓存目录。C++/WinRT headers 可通过 `MEMORY_MONITOR_WINRT_INCLUDE` 指定，或放到工具链缓存同级的 `cppwinrt/include`。构建输出为 `MemoryMonitor.exe` 和 `MemoryMonitorTaskbar.dll`，并检查导入表中没有 Windhawk 或动态 libc++/libunwind。Windows 运行只依赖系统 DLL、UCRT 和 `dbghelp.dll`，不读取 Windhawk 文件。
 
 Windows 功能检查使用合成快照，在临时目录运行并清理自己的窗口：
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File tests\windows-smoke.ps1 -Exe "C:\path\to\MemoryMonitor.exe"
-powershell -NoProfile -ExecutionPolicy Bypass -File tests\taskbar-overlay.ps1 -Exe "C:\path\to\MemoryMonitor.exe"
+powershell -NoProfile -ExecutionPolicy Bypass -File tests\taskbar-injected.ps1 -Exe "C:\path\to\MemoryMonitor.exe" -TaskbarDll "C:\path\to\MemoryMonitorTaskbar.dll"
 ```
 
-资源测量入口如下；结果只覆盖指定 Windows 主进程，Linux 采集器与查询子进程必须另测，不能将其解释为总成本：
+资源测量入口如下；数据目录中的 `window.ini` 应先启用 `taskbar=1`。脚本会分别报告主进程和 Explorer 注入增量，但 Explorer CPU 包含其正常后台活动：
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\measure.ps1 -ProcessId 1234 -Seconds 1800 -OutputPath viewer-metrics.json
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\measure-injected.ps1 `
+  -Exe "C:\path\to\MemoryMonitor.exe" -Data "C:\path\to\data" `
+  -Seconds 1800 -OutputPath taskbar-metrics.json
 ```
 
 ## 配置、升级与卸载
@@ -72,7 +79,7 @@ wsl_percent=90
 
 - 默认数据目录为 EXE 同目录的 `data/`。可传 `--data-dir "D:\path\data" --distro "distribution-name"`；`start.sh` 自动传入当前发行版名称并保存到本地 `window.ini`。
 - `data/` 包含快照、租约、锁文件、窗口位置、主题/尺寸设置和脚本错误输出，不提交或上传。仅选择一个 WSL 2 发行版作为发布入口；同目录的重复窗口或脚本会被拒绝。
-- 升级时先通过右键退出，等待脚本结束，然后替换 EXE、`scripts/`、`wsl/`，保留 `data/window.ini`。重新从 WSL 启动即可。
+- 升级时先通过右键退出，等待脚本结束，然后替换 EXE、`MemoryMonitorTaskbar.dll`、`scripts/`、`wsl/` 和 `licenses/`，保留 `data/window.ini`。重新从 WSL 启动即可。
 - 卸载时退出并等待采集脚本结束，删除整个应用目录即可；没有系统服务或自启动项需要移除。
 - 出现短横线时查看 `data/viewer.log`。按时间和来源可定位 Windows API 错误、WSL 文件读写、解析、版本、序号停更或租约问题。日志按故障变化记录，恢复时也会留一条记录。WSL 脚本的内存字段校验、写入失败和租约退出原因在 `data/collector.log`。
 
@@ -80,7 +87,7 @@ wsl_percent=90
 
 已在 Windows 11 x64 实机运行真实采集，并检查合成快照的计算、过期、格式错误、恢复、单实例、退出租约清理，以及模拟恢复消息、显示变化消息和 150% DPI 消息。本轮 Windows 冒烟检查还验证一位小数与 `G` 单位、百分比增至三位时仅扩展百分比列、大容量恢复后窗口收窄、亮暗背景及设置持久化、三个尺寸档、滚轮改尺寸、拖动捕获与延后刷新；Windows 截图逐像素核对图标上下边缘、数字列及右边距。Linux 核心测试启用 AddressSanitizer / UndefinedBehaviorSanitizer；脚本测试覆盖字段、单位、溢出、重复写入及租约失效。
 
-在 Windows 11 x64 主任务栏上已验证不依赖 Windhawk 的两行读数、150 个逻辑像素固定槽、任务栏 owner 关系、高占用红色、宽容量缩放、原生菜单、显示模式切换和退出清理。`tests/taskbar-overlay.ps1` 使用临时目录和合成快照，需要解锁并显示主任务栏。Windows 11 未提供任务栏内部布局预留 API，因此不再宣称扩展能够强制按钮溢出时重排。
+在 Windows 11 x64 主任务栏上已经实测项目 DLL 注入 Explorer、`SystemTrayFrameGrid` 插入 150 像素列、Windows/WSL 两行数据、任务按钮和托盘内容重排、切回悬浮窗后的 DLL 卸载、重新注入、正常退出清理，以及主进程被强制结束后 watchdog 自清理。测试使用临时目录和合成快照；锁屏时真实鼠标事件会被 `LockApp` 截获，因此该轮改用同一 feed 命令通道验证切换，原生菜单指针点击需在解锁桌面复测。
 
 真实系统休眠、多显示器热拔插、WSL 自然空闲退出影响及完整 30 分钟整体资源预算验收仍待验证。后台脚本与跨系统 I/O 可能影响 WSL 存活，预览版不宣称已经满足这项约束；不会主动启停发行版来制造测试条件。
 

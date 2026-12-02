@@ -10,7 +10,7 @@
 #include "diagnostics.h"
 #include "resource.h"
 #include "version.h"
-#include "taskbar-overlay.h"
+#include "taskbar-host.h"
 
 #define PATH_CAP 1024
 #define ARRAY_COUNT(a) (sizeof(a)/sizeof((a)[0]))
@@ -587,7 +587,7 @@ static void taskbar_command(mm_taskbar_command command,void *context) {
 }
 static bool sync_taskbar_mode(void) {
     if (!app.prefer_taskbar) {
-        mm_taskbar_overlay_hide();
+        mm_taskbar_host_hide();
         if (!IsWindowVisible(app.window)) ShowWindow(app.window,SW_SHOWNOACTIVATE);
         return false;
     }
@@ -599,8 +599,10 @@ static bool sync_taskbar_mode(void) {
         rows[i].valid=app.rows[i].valid;
         rows[i].high=app.rows[i].high;
     }
-    mm_taskbar_overlay_start(taskbar_command,NULL);
-    bool shown=mm_taskbar_overlay_update(rows);
+    wchar_t symbols[PATH_CAP];
+    if (!join_path(symbols,app.data_dir,L"symbols")) symbols[0]=0;
+    mm_taskbar_host_start(taskbar_command,NULL,symbols);
+    bool shown=mm_taskbar_host_update(rows);
     if (shown) {
         if (IsWindowVisible(app.window)) ShowWindow(app.window,SW_HIDE);
     } else if (!IsWindowVisible(app.window)) {
@@ -839,7 +841,7 @@ static LRESULT CALLBACK window_proc(HWND window, UINT msg, WPARAM w, LPARAM l) {
         return TRUE;
     case WM_CLOSE: save_position(window); DestroyWindow(window); return 0;
     case WM_DESTROY:
-        mm_taskbar_overlay_shutdown();
+        mm_taskbar_host_shutdown();
         KillTimer(window,1); SetEvent(app.stop);
         for (int i=0;i<3;++i) if (app.threads[i]) CancelSynchronousIo(app.threads[i]);
         PostQuitMessage(0); return 0;

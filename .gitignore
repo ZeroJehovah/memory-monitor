@@ -13,6 +13,8 @@ obj/
 *.o
 *.a
 *.lib
+__pycache__/
+*.pyc
 
 # Runtime and local data
 local/

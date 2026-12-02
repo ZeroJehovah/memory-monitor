@@ -1,0 +1,586 @@
+// SPDX-License-Identifier: GPL-3.0
+// Primary taskbar host adapted from Taskbar Disk Space Label by allelimo,
+// revision 494cecad37227b5dc5cf0e112ee8bd91c350281b, GPL-3.0.
+// Display and viewer communication added by Memory Monitor contributors.
+// Icon paths: Bootstrap Icons, MIT, see assets/icons/LICENSE.
+#include <windows.h>
+
+#ifdef GetCurrentTime
+#undef GetCurrentTime
+#endif
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cwchar>
+#include <functional>
+#include <optional>
+#include <string>
+
+#include <winrt/Windows.Foundation.Collections.h>
+#include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.UI.h>
+#include <winrt/Windows.UI.Xaml.Automation.h>
+#include <winrt/Windows.UI.Xaml.Controls.Primitives.h>
+#include <winrt/Windows.UI.Xaml.Controls.h>
+#include <winrt/Windows.UI.Xaml.Input.h>
+#include <winrt/Windows.UI.Xaml.Markup.h>
+#include <winrt/Windows.UI.Xaml.Media.h>
+#include <winrt/Windows.UI.Xaml.h>
+
+#include "taskbar-panel.hpp"
+#include "symbols.h"
+
+// @TASKBAR_PROTOCOL@
+
+using namespace winrt::Windows::UI::Xaml;
+using namespace winrt::Windows::UI::Xaml::Controls;
+using namespace winrt::Windows::UI::Xaml::Media;
+
+namespace {
+
+using memory_monitor::PanelAction;
+using memory_monitor::TaskbarSymbols;
+
+constexpr wchar_t kRunFromWindowThread[] =
+    L"MemoryMonitor_RunFromWindowThread_1";
+
+[[clang::no_destroy]] std::optional<memory_monitor::TaskbarPanel> g_view;
+[[clang::no_destroy]] ColumnDefinition g_label_column{nullptr};
+[[clang::no_destroy]] DispatcherTimer g_refresh_timer{nullptr};
+winrt::event_token g_refresh_token{};
+
+std::atomic_bool g_running{false};
+std::atomic_bool g_stopping{false};
+std::atomic_bool g_label_injected{false};
+std::atomic_bool g_panel_removed{false};
+std::atomic<HWND> g_taskbar_window{nullptr};
+HANDLE g_watchdog_stop{};
+HANDLE g_watchdog_thread{};
+wchar_t g_symbol_root[MAX_PATH]{};
+
+HMODULE g_symbols_module{};
+void* g_symbols_task_band{};
+TaskbarSymbols g_symbols;
+HMODULE g_module{};
+
+void log_line(const wchar_t* text) {
+    if (text) {
+        OutputDebugStringW(L"[MemoryMonitorTaskbar] ");
+        OutputDebugStringW(text);
+        OutputDebugStringW(L"\n");
+    }
+}
+
+HWND FindFeedWindow() {
+    HWND result = nullptr;
+    EnumWindows(
+        [](HWND window, LPARAM context) -> BOOL {
+            wchar_t class_name[64]{};
+            if (GetClassNameW(window, class_name,
+                              static_cast<int>(std::size(class_name))) &&
+                !_wcsicmp(class_name, TASKBAR_CLASS)) {
+                *reinterpret_cast<HWND*>(context) = window;
+                return FALSE;
+            }
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&result));
+    return result;
+}
+
+void report_status(WPARAM status, DWORD error) {
+    HWND feed = FindFeedWindow();
+    if (feed) {
+        PostMessageW(feed, TASKBAR_STATUS, status, static_cast<LPARAM>(error));
+    }
+}
+
+FrameworkElement FindChildRecursive(
+    FrameworkElement element,
+    const std::function<bool(FrameworkElement)>& callback,
+    int max_depth = 20) {
+    if (!element || max_depth <= 0) {
+        return nullptr;
+    }
+    int count = VisualTreeHelper::GetChildrenCount(element);
+    for (int i = 0; i < count; ++i) {
+        auto child =
+            VisualTreeHelper::GetChild(element, i).try_as<FrameworkElement>();
+        if (!child) {
+            continue;
+        }
+        if (callback(child)) {
+            return child;
+        }
+        auto found = FindChildRecursive(child, callback, max_depth - 1);
+        if (found) {
+            return found;
+        }
+    }
+    return nullptr;
+}
+
+HWND FindCurrentProcessTaskbarWindow() {
+    HWND result = nullptr;
+    EnumWindows(
+        [](HWND window, LPARAM context) -> BOOL {
+            DWORD process_id = 0;
+            wchar_t class_name[32]{};
+            if (GetWindowThreadProcessId(window, &process_id) &&
+                process_id == GetCurrentProcessId() &&
+                GetClassNameW(window, class_name,
+                              static_cast<int>(std::size(class_name))) &&
+                !_wcsicmp(class_name, L"Shell_TrayWnd")) {
+                *reinterpret_cast<HWND*>(context) = window;
+                return FALSE;
+            }
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&result));
+    return result;
+}
+
+XamlRoot GetTaskbarXamlRoot(HWND taskbar) {
+    HWND task_switch =
+        reinterpret_cast<HWND>(GetPropW(taskbar, L"TaskbandHWND"));
+    if (!task_switch) {
+        report_status(TASKBAR_STATUS_TASKBAND_MISSING, GetLastError());
+        return nullptr;
+    }
+    void* task_band =
+        reinterpret_cast<void*>(GetWindowLongPtrW(task_switch, 0));
+    if (!task_band) {
+        report_status(TASKBAR_STATUS_TASKBAND_MISSING, GetLastError());
+        return nullptr;
+    }
+
+    HMODULE taskbar_module =
+        GetModuleHandleW(L"taskbar.dll");
+    if (!taskbar_module) {
+        taskbar_module = LoadLibraryExW(L"taskbar.dll", nullptr,
+                                        LOAD_LIBRARY_SEARCH_SYSTEM32);
+    }
+    if (!taskbar_module) {
+        report_status(TASKBAR_STATUS_SYMBOLS_FAILED, GetLastError());
+        return nullptr;
+    }
+
+    if (taskbar_module != g_symbols_module || task_band != g_symbols_task_band) {
+        if (!memory_monitor::ResolveTaskbarSymbols(taskbar_module, task_band,
+                                                   g_symbol_root, &g_symbols)) {
+            log_line(g_symbols.detail);
+            report_status(TASKBAR_STATUS_SYMBOLS_FAILED, g_symbols.error);
+            return nullptr;
+        }
+        g_symbols_module = taskbar_module;
+        g_symbols_task_band = task_band;
+        report_status(TASKBAR_STATUS_SYMBOLS_READY, 0);
+    }
+
+    void* site = reinterpret_cast<BYTE*>(task_band) +
+                 g_symbols.task_list_wnd_site_offset;
+    void* taskbar_host_shared[2]{};
+    g_symbols.get_taskbar_host(site, taskbar_host_shared);
+    if (!taskbar_host_shared[0] || !taskbar_host_shared[1]) {
+        if (taskbar_host_shared[1]) {
+            g_symbols.decref(taskbar_host_shared[1]);
+        }
+        report_status(TASKBAR_STATUS_XAML_FAILED, ERROR_NOT_FOUND);
+        return nullptr;
+    }
+
+    const BYTE* frame_height =
+        reinterpret_cast<const BYTE*>(g_symbols.frame_height);
+    if (frame_height[0] != 0x48 || frame_height[1] != 0x83 ||
+        frame_height[2] != 0xEC || frame_height[4] != 0x48 ||
+        frame_height[5] != 0x83 || frame_height[6] != 0xC1 ||
+        frame_height[7] > 0x7F) {
+        g_symbols.decref(taskbar_host_shared[1]);
+        report_status(TASKBAR_STATUS_SYMBOLS_FAILED, ERROR_NOT_SUPPORTED);
+        return nullptr;
+    }
+    size_t xaml_offset = frame_height[7];
+    auto* unknown = *reinterpret_cast<IUnknown**>(
+        reinterpret_cast<BYTE*>(taskbar_host_shared[0]) + xaml_offset);
+    if (!unknown) {
+        g_symbols.decref(taskbar_host_shared[1]);
+        report_status(TASKBAR_STATUS_XAML_FAILED, ERROR_NOT_FOUND);
+        return nullptr;
+    }
+
+    FrameworkElement taskbar_element = nullptr;
+    unknown->QueryInterface(winrt::guid_of<FrameworkElement>(),
+                            winrt::put_abi(taskbar_element));
+    auto result = taskbar_element ? taskbar_element.XamlRoot() : nullptr;
+    g_symbols.decref(taskbar_host_shared[1]);
+    return result;
+}
+
+using RunFromWindowThreadProc = void (*)(void*);
+
+void RunGuarded(RunFromWindowThreadProc proc, void* param) {
+    try {
+        proc(param);
+    } catch (...) {
+        report_status(TASKBAR_STATUS_XAML_FAILED,
+                      static_cast<DWORD>(winrt::to_hresult()));
+    }
+}
+
+bool RunFromWindowThread(HWND window, RunFromWindowThreadProc proc,
+                         void* proc_param) {
+    static const UINT message = RegisterWindowMessageW(kRunFromWindowThread);
+    struct Param {
+        RunFromWindowThreadProc proc;
+        void* proc_param;
+    };
+    DWORD thread_id = GetWindowThreadProcessId(window, nullptr);
+    if (!thread_id) {
+        return false;
+    }
+    if (thread_id == GetCurrentThreadId()) {
+        RunGuarded(proc, proc_param);
+        return true;
+    }
+    HHOOK hook = SetWindowsHookExW(
+        WH_CALLWNDPROC,
+        [](int code, WPARAM wparam, LPARAM lparam) -> LRESULT {
+            if (code == HC_ACTION) {
+                const auto* message = reinterpret_cast<const CWPSTRUCT*>(lparam);
+                if (message->message ==
+                    RegisterWindowMessageW(kRunFromWindowThread)) {
+                    auto* param = reinterpret_cast<Param*>(message->lParam);
+                    RunGuarded(param->proc, param->proc_param);
+                }
+            }
+            return CallNextHookEx(nullptr, code, wparam, lparam);
+        },
+        nullptr, thread_id);
+    if (!hook) {
+        report_status(TASKBAR_STATUS_THREAD_FAILED, GetLastError());
+        return false;
+    }
+    Param param{proc, proc_param};
+    SendMessageW(window, message, 0, reinterpret_cast<LPARAM>(&param));
+    UnhookWindowsHookEx(hook);
+    return true;
+}
+
+void ReleaseOwnedXaml() {
+    if (g_refresh_timer) {
+        g_refresh_timer.Stop();
+        g_refresh_timer.Tick(g_refresh_token);
+        g_refresh_timer = nullptr;
+    }
+    if (!g_view) {
+        g_label_column = nullptr;
+        g_label_injected.store(false);
+        return;
+    }
+
+    auto panel_element = g_view->element();
+    auto parent_element =
+        VisualTreeHelper::GetParent(panel_element).try_as<FrameworkElement>();
+    auto parent = parent_element.try_as<Panel>();
+    if (parent) {
+        auto children = parent.Children();
+        uint32_t index = 0;
+        if (children.IndexOf(panel_element, index)) {
+            children.RemoveAt(index);
+        }
+        auto parent_grid = parent_element.try_as<Grid>();
+        if (parent_grid && g_label_column) {
+            auto columns = parent_grid.ColumnDefinitions();
+            uint32_t column_index = 0;
+            if (columns.IndexOf(g_label_column, column_index)) {
+                for (uint32_t i = 0; i < children.Size(); ++i) {
+                    auto child = children.GetAt(i).try_as<FrameworkElement>();
+                    if (!child) {
+                        continue;
+                    }
+                    int current = Grid::GetColumn(child);
+                    if (current > static_cast<int>(column_index)) {
+                        Grid::SetColumn(child, current - 1);
+                    }
+                }
+                columns.RemoveAt(column_index);
+            }
+        }
+    }
+    g_label_column = nullptr;
+    g_view.reset();
+    g_label_injected.store(false);
+}
+
+void RefreshPanel() {
+    if (!g_view || !g_running.load()) {
+        return;
+    }
+    HWND feed = FindFeedWindow();
+    DWORD stamp = feed
+                      ? static_cast<DWORD>(reinterpret_cast<UINT_PTR>(
+                            GetPropW(feed, TASKBAR_TICK)))
+                      : 0;
+    wchar_t caption[260]{};
+    if (stamp && (GetTickCount() | 1u) - stamp < 3000) {
+        GetWindowTextW(feed, caption,
+                       static_cast<int>(std::size(caption)));
+    }
+    wchar_t* second = wcschr(caption, L'\n');
+    if (!second || second - caption < 2 || !second[1] || !second[2] ||
+        (caption[0] != TASKBAR_NORMAL && caption[0] != TASKBAR_HIGH) ||
+        (second[1] != TASKBAR_NORMAL && second[1] != TASKBAR_HIGH)) {
+        g_view->hide();
+        return;
+    }
+    *second++ = 0;
+    const wchar_t* lines[] = {caption + 1, second + 1};
+    const bool high[] = {caption[0] == TASKBAR_HIGH,
+                         second[0] == TASKBAR_HIGH};
+    if (g_view->update(lines, high)) {
+        PostMessageW(feed, TASKBAR_ACK, stamp, 0);
+    }
+}
+
+void TickPanel() noexcept {
+    try {
+        RefreshPanel();
+    } catch (...) {
+        report_status(TASKBAR_STATUS_XAML_FAILED,
+                      static_cast<DWORD>(winrt::to_hresult()));
+    }
+}
+
+void AddMemoryPanel(void* param) {
+    if (!g_running.load() || g_stopping.load()) {
+        return;
+    }
+    HWND taskbar = reinterpret_cast<HWND>(param);
+    auto root = GetTaskbarXamlRoot(taskbar);
+    if (!root) {
+        return;
+    }
+    auto content = root.Content().try_as<FrameworkElement>();
+    if (!content) {
+        return;
+    }
+    auto tray = FindChildRecursive(content, [](FrameworkElement element) {
+        return element.Name() == L"SystemTrayFrameGrid";
+    });
+    if (!tray) {
+        report_status(TASKBAR_STATUS_XAML_FAILED, ERROR_NOT_FOUND);
+        return;
+    }
+    auto panel = tray.try_as<Panel>();
+    if (!panel) {
+        report_status(TASKBAR_STATUS_XAML_FAILED, ERROR_NOT_SUPPORTED);
+        return;
+    }
+
+    auto existing = FindChildRecursive(tray, [](FrameworkElement element) {
+        return element.Name() == L"MemoryMonitorPanel";
+    });
+    if (existing) {
+        g_taskbar_window.store(taskbar);
+        g_label_injected.store(true);
+        return;
+    }
+
+    ReleaseOwnedXaml();
+    g_view.emplace([](PanelAction action) {
+        HWND feed = FindFeedWindow();
+        if (!feed) {
+            return;
+        }
+        UINT command = action == PanelAction::Float
+                           ? ID_TASKBAR
+                           : action == PanelAction::Help ? ID_ABOUT : ID_EXIT;
+        PostMessageW(feed, TASKBAR_COMMAND, command, 0);
+    });
+
+    auto panel_element = g_view->element();
+    auto children = panel.Children();
+    const auto tray_class = winrt::get_class_name(tray);
+    if (tray_class == L"Windows.UI.Xaml.Controls.StackPanel") {
+        children.InsertAt(0, panel_element);
+    } else {
+        auto grid = tray.try_as<Grid>();
+        if (!grid) {
+            ReleaseOwnedXaml();
+            report_status(TASKBAR_STATUS_XAML_FAILED, ERROR_NOT_SUPPORTED);
+            return;
+        }
+        auto columns = grid.ColumnDefinitions();
+        g_label_column = ColumnDefinition();
+        g_label_column.Width(GridLengthHelper::Auto());
+        columns.InsertAt(0, g_label_column);
+        for (uint32_t i = 0; i < children.Size(); ++i) {
+            auto child = children.GetAt(i).try_as<FrameworkElement>();
+            if (child) {
+                Grid::SetColumn(child, Grid::GetColumn(child) + 1);
+            }
+        }
+        Grid::SetColumn(panel_element, 0);
+        children.InsertAt(0, panel_element);
+    }
+
+    g_refresh_timer = DispatcherTimer();
+    g_refresh_timer.Interval(std::chrono::seconds(1));
+    g_refresh_token = g_refresh_timer.Tick([](auto&&, auto&&) { TickPanel(); });
+    g_refresh_timer.Start();
+    g_taskbar_window.store(taskbar);
+    g_label_injected.store(true);
+    RefreshPanel();
+    report_status(TASKBAR_STATUS_PANEL_READY, 0);
+}
+
+void RemoveMemoryPanel(void*) {
+    g_panel_removed.store(false);
+    ReleaseOwnedXaml();
+    g_panel_removed.store(!g_view.has_value());
+    g_taskbar_window.store(nullptr);
+}
+
+void ApplyMemoryPanelIfAvailable() {
+    if (!g_running.load() || g_stopping.load()) {
+        return;
+    }
+    HWND taskbar = FindCurrentProcessTaskbarWindow();
+    if (!taskbar) {
+        return;
+    }
+    g_taskbar_window.store(taskbar);
+    if (!RunFromWindowThread(taskbar, AddMemoryPanel, taskbar)) {
+        report_status(TASKBAR_STATUS_THREAD_FAILED, GetLastError());
+    }
+}
+
+DWORD WINAPI WatchdogThread(void*) {
+    ULONGLONG feed_missing_since = 0;
+    while (WaitForSingleObject(g_watchdog_stop, 1000) == WAIT_TIMEOUT) {
+        if (!g_running.load()) {
+            break;
+        }
+        if (!FindFeedWindow()) {
+            if (!feed_missing_since) {
+                feed_missing_since = GetTickCount64();
+            } else if (GetTickCount64() - feed_missing_since >= 3000) {
+                g_running.store(false);
+                g_stopping.store(true);
+                HWND taskbar = FindCurrentProcessTaskbarWindow();
+                if (taskbar &&
+                    RunFromWindowThread(taskbar, RemoveMemoryPanel, nullptr) &&
+                    g_panel_removed.load()) {
+                    HMODULE module = g_module;
+                    HANDLE thread = g_watchdog_thread;
+                    g_watchdog_thread = nullptr;
+                    if (g_watchdog_stop) {
+                        CloseHandle(g_watchdog_stop);
+                        g_watchdog_stop = nullptr;
+                    }
+                    if (thread) {
+                        CloseHandle(thread);
+                    }
+                    FreeLibraryAndExitThread(module, 0);
+                }
+                g_stopping.store(false);
+                g_running.store(true);
+                feed_missing_since = GetTickCount64();
+            }
+            continue;
+        }
+        feed_missing_since = 0;
+        ApplyMemoryPanelIfAvailable();
+    }
+    return 0;
+}
+
+}  // namespace
+
+extern "C" __declspec(dllexport) BOOL WINAPI
+MemoryMonitorTaskbarStart(LPCWSTR symbol_root) {
+    if (symbol_root) {
+        wcsncpy_s(g_symbol_root, symbol_root, _TRUNCATE);
+    } else {
+        g_symbol_root[0] = 0;
+    }
+    if (g_running.load()) {
+        ApplyMemoryPanelIfAvailable();
+        return TRUE;
+    }
+    if (g_watchdog_stop) {
+        CloseHandle(g_watchdog_stop);
+        g_watchdog_stop = nullptr;
+    }
+    g_watchdog_stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!g_watchdog_stop) {
+        report_status(TASKBAR_STATUS_THREAD_FAILED, GetLastError());
+        return FALSE;
+    }
+    g_stopping.store(false);
+    g_running.store(true);
+    g_watchdog_thread =
+        CreateThread(nullptr, 0, WatchdogThread, nullptr, 0, nullptr);
+    if (!g_watchdog_thread) {
+        g_running.store(false);
+        CloseHandle(g_watchdog_stop);
+        g_watchdog_stop = nullptr;
+        report_status(TASKBAR_STATUS_THREAD_FAILED, GetLastError());
+        return FALSE;
+    }
+    ApplyMemoryPanelIfAvailable();
+    report_status(TASKBAR_STATUS_STARTED, 0);
+    return TRUE;
+}
+
+extern "C" __declspec(dllexport) void WINAPI MemoryMonitorTaskbarStop() {
+    g_stopping.store(true);
+    g_running.store(false);
+    if (g_watchdog_stop) {
+        SetEvent(g_watchdog_stop);
+    }
+    if (g_watchdog_thread) {
+        WaitForSingleObject(g_watchdog_thread, 3000);
+        CloseHandle(g_watchdog_thread);
+        g_watchdog_thread = nullptr;
+    }
+    if (g_watchdog_stop) {
+        CloseHandle(g_watchdog_stop);
+        g_watchdog_stop = nullptr;
+    }
+
+    bool removed = false;
+    for (int attempt = 0; attempt < 5 && !removed; ++attempt) {
+        g_panel_removed.store(false);
+        HWND taskbar = g_taskbar_window.load();
+        if (!taskbar || !IsWindow(taskbar)) {
+            taskbar = FindCurrentProcessTaskbarWindow();
+        }
+        if (taskbar) {
+            removed = RunFromWindowThread(taskbar, RemoveMemoryPanel, nullptr);
+            removed = removed && g_panel_removed.load();
+        }
+        if (!removed) {
+            Sleep(50);
+        }
+    }
+    if (!removed && g_label_injected.load()) {
+        log_line(L"Could not remove the taskbar XAML panel before unload");
+    }
+    g_symbols_module = nullptr;
+    g_symbols_task_band = nullptr;
+    g_symbols = {};
+    g_stopping.store(false);
+}
+
+BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
+    if (reason == DLL_PROCESS_ATTACH) {
+        g_module = instance;
+        DisableThreadLibraryCalls(instance);
+    }
+    return TRUE;
+}

@@ -2,7 +2,7 @@
 
 ## 当前实现
 
-预览版已经实现原生 Windows 悬浮窗、主任务栏面板、Windows API 采样、WSL 文件快照、脚本租约及构建/测试入口。当前采用 C17 + Win32 + GDI，Windows EXE 加一套 Bash 采集与启动脚本，不安装后台服务、启动项或任务栏扩展。版本唯一来源为 `VERSION`。
+预览版已经实现原生 Windows 悬浮窗、注入式主任务栏面板、Windows API 采样、WSL 文件快照、脚本租约及构建/测试入口。主程序采用 C17 + Win32 + GDI；任务栏显示使用项目自己的 C++/WinRT `MemoryMonitorTaskbar.dll`，由主程序注入 Explorer。运行时不依赖 Windhawk、后台服务、启动项或常驻 helper。版本唯一来源为 `VERSION`。
 
 目标平台为 Windows x64 和 WSL 2；已经在 Windows 11 x64 运行。轻量预算仍需完整测量验收，真实休眠、显示器热拔插与 WSL 自然空闲退出影响尚未验证，不能把模拟消息测试当作这些实机场景通过。
 
@@ -17,27 +17,31 @@
 - Windows 文件读取器：单独后台线程每秒读取、校验并维护新鲜度；WSL 异常时最多每 30 秒执行只读列表查询，超时两秒，并通过 WSL API 查询版本。
 - 指标模型：验证原始值，计算已用量与百分比，记录采样时间、年龄和状态。
 - Windows 窗口：接收快照、显示数据、处理交互和位置恢复，不执行阻塞 I/O。
-- 任务栏面板：在主 UI 线程维护透明绘制窗口和隐藏命中窗口，跟随主任务栏位置与系统主题，不注入 Explorer。
+- 任务栏管理器：在 `MemoryMonitor.exe` 内维护隐藏 feed 窗口、ACK/命令/状态协议、Explorer 重启检测和生命周期重试。
+- 任务栏注入器：定位 `Shell_TrayWnd` 所属 Explorer，远程装载本项目 DLL，并调用其 Start/Stop 导出。
+- 任务栏宿主 DLL：在 Explorer UI 线程解析 `taskbar.dll` 私有 ABI，向 `SystemTrayFrameGrid` 插入两行 XAML 面板并维护清理。
 
-对应源码为 `core/metrics.c`、`windows/main.c`、`windows/taskbar-overlay.c`、`wsl/collector.sh` 与 `wsl/collector-lib.sh`。显示真实采样；合成数据只用于 `tests/`。
+对应源码为 `core/metrics.c`、`windows/main.c`、`windows/taskbar-host.c`、`windows/taskbar-injector.c`、`taskbar/host.cpp.in`、`taskbar/symbols.cpp`、`wsl/collector.sh` 与 `wsl/collector-lib.sh`。显示真实采样；合成数据只用于 `tests/`。
 
 ## 主任务栏显示
 
-任务栏模式完全位于 `MemoryMonitor.exe` 内。`windows/taskbar-overlay.c` 创建一个 150 × 32 逻辑像素的 layered Win32 窗口，并以 `TrayNotifyWnd.left - width` 固定在主屏通知区左侧。另一个近乎不可见的顶层命中窗口覆盖同一矩形，保证空白处也能接收右键并阻止点击穿透。两个窗口均以 `Shell_TrayWnd` 为 owner、保持 topmost，但不修改 Explorer 的窗口树或任务栏布局。
+主程序创建隐藏的 `MemoryMonitor.TaskbarFeed.3` feed 窗口并发布两行文本、严重程度和 tick。`taskbar-injector.c` 与 Windhawk 的核心装载顺序一致：定位 Explorer、分配并写入远程路径和 x86-64 bootstrap、设置只读可执行保护、通过 `NtCreateThreadEx` 调用目标进程中的 `LoadLibraryW`，再以远程线程调用 DLL 的 Start/Stop 导出。只处理 Explorer 单进程，不引入 Windhawk 的全局进程枚举、注入器、private namespace 或运行时文件。
 
-绘制使用任务栏同款亮暗前景色和嵌入 ICO。视觉窗口以当前主题的黑或白作为色键透明背景，使任务栏背景直接透出；命中窗口使用 1/255 全局不透明度，资源成本仍归主进程。两行使用 Consolas，默认 150 个逻辑像素固定槽；容量变宽时统一缩小字体而不是扩展槽宽。行间共用图标列、已用量、总量和百分比列，斜杠与 `G` 不加空格。图标、文字、斜杠和百分号按数字墨迹高度对齐；命中窗口和视觉窗口的标题保留两行完整读数供窗口辅助技术读取。
+宿主 DLL 从 `Shell_TrayWnd` 的 `TaskbandHWND` 取得 `CTaskBand` 和 `ITaskListWndSite` 虚表子对象，调用 `CTaskBand::GetTaskbarHost`，并从 `TaskbarHost::FrameHeight` 指令恢复 XAML 字段偏移。它递归找到 `SystemTrayFrameGrid`，在 Grid 第 0 列插入自动宽度列，将现有子元素列号加一；面板固定 150 逻辑像素，任务栏按钮和托盘内容因此真实重排。StackPanel 变体使用首个子元素插入路径。
 
-主任务栏或通知区句柄变化时，每秒刷新会销毁旧面板并重新创建；Explorer 重启期间面板不可用则自动显示悬浮窗。右键菜单使用原生 `TrackPopupMenu`，提供「切换到悬浮窗」「使用说明」「退出」，选择后以主窗口 `WM_COMMAND` 推动状态变化。退出和切换模式都会同步销毁视觉窗口、命中窗口、字体、画刷与图标。
+`WH_CALLWNDPROC` 和注册消息只负责把 XAML 操作调度到 Explorer 任务栏 UI 线程，不是初始注入机制。watchdog 每秒检查任务栏树，托盘重建后重新插入。面板沿用旧模组的 `Viewbox` 宽容量缩放、两行列对齐、高占用红色和 `MenuFlyout`。`Stop` 在 UI 线程移除元素和列、还原 Grid 列号并停止 timer；正常退出随后远程调用 `FreeLibrary`。
 
-Windows 11 没有公开 API 让普通进程参与 Explorer 内部任务栏布局。本实现不注入、不挂钩 Explorer，因此面板能固定贴在通知区左侧但不强制任务栏按钮让出槽位；极端拥挤时可能覆盖最右侧任务按钮。需要参与布局就必须注入 Explorer，这与去除额外运行软件和便于归因资源占用的目标冲突。
+主程序 feed 消失超过 3 秒时，Explorer watchdog 会清理 XAML 并调用 `FreeLibraryAndExitThread` 自卸载，避免主进程崩溃后永久残留。Explorer 重启时旧进程句柄失效，管理器会重新定位并注入；ACK 超过 3.5 秒仍不可用时恢复悬浮窗。`viewer.log` 记录注入、符号解析、XAML 插入、ACK 和卸载失败。
 
-在解锁的 Windows 11 桌面运行：
+Windows 11 x64 实机验证：
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File tests\taskbar-overlay.ps1 -Exe "C:\path\to\MemoryMonitor.exe"
+powershell -NoProfile -ExecutionPolicy Bypass -File tests\taskbar-injected.ps1 `
+  -Exe "C:\path\to\MemoryMonitor.exe" `
+  -TaskbarDll "C:\path\to\MemoryMonitorTaskbar.dll"
 ```
 
-测试使用本地临时数据目录和合成 WSL 快照，检查 owner/位置/150 像素槽、真实两行渲染、高占用红色、宽容量缩放、原生菜单和 Esc、切换悬浮窗、恢复任务栏及退出清理。
+测试使用临时目录和合成快照，检查 Explorer 模块路径、150 像素 XAML 面板、Windows/WSL 两行、任务按钮和托盘边界重排、命令切换、DLL 卸载、重新注入、正常退出清理及异常退出自清理。锁屏时不能向 Explorer 发送真实鼠标事件，此时测试走同一 feed 命令通道并明确报告 `MenuPointerTested=false`；解锁桌面会执行原生菜单点击。
 
 ## 指标契约
 
@@ -98,17 +102,17 @@ Windows 每 5 秒原子更新 `viewer.lease`，包含本次窗口标识与递增
 
 ## 资源预算与构建方向
 
-首轮原型目标为 EXE 不超过 1 MiB，稳定阶段主进程私有提交内存不超过 10 MiB、工作集不超过 20 MiB，工具及其采集子进程的平均 CPU 占整机总算力不超过 0.1%。这些是待校准的工程目标，没有实测通过记录；工作集包含共享页，不能作为独占物理内存使用量。
+首轮原型目标为 EXE 不超过 1 MiB，稳定阶段主进程私有提交内存不超过 10 MiB、工作集不超过 20 MiB，工具及其采集子进程的平均 CPU 占整机总算力不超过 0.1%。任务栏 DLL 的私有页、工作集和 CPU 归 Explorer 口径，必须单独报告 Explorer 增量；工作集包含共享页，不能作为独占物理内存使用量。
 
-测量启动阶段及预热后至少 30 分钟的运行情况，分别记录主进程和采集子进程的平均值、峰值、CPU 时间、调用次数及句柄变化。对比监控关闭、仅 Windows 采集、完整采集三种情况，单独报告 WSL 查询延迟与对空闲退出的影响。外部 WSL 进程无法准确计量时应标明缺口，不能据主进程推断整体达标。
+`scripts/measure-injected.ps1` 在注入前记录 Explorer 基线，同时采样主进程、Explorer 注入均值和卸载后数值。测量启动阶段及预热后至少 30 分钟的运行情况，分别记录主进程、Explorer 增量、采集子进程的平均值、峰值、CPU 时间、调用次数及句柄变化。Explorer CPU 包含其正常后台活动，不能当作 DLL 独占 CPU；外部 WSL 进程无法准确计量时应标明缺口。
 
-构建使用固定 `llvm-mingw 20261117` UCRT x64 工具链，下载 SHA-256 校验值由 `scripts/toolchain.sh` 记录，缓存位于仓库外；`scripts/build.sh` 生成版本资源、编译并记录 PE 导入表及产物哈希。依赖为系统 Win32 DLL 与 UCRT，没有额外 UI、语言运行时或 Explorer 扩展。工具链仅供构建，不分发进应用目录。
+构建使用固定 `llvm-mingw 20261117` UCRT x64 工具链，下载 SHA-256 校验值由 `scripts/toolchain.sh` 记录；C++/WinRT projection headers 通过 `MEMORY_MONITOR_WINRT_INCLUDE` 或外部缓存提供。`scripts/build.sh` 生成版本资源、panel 源码和宿主源码，编译静态 C++ 运行时的 DLL，检查导入表并记录哈希。被禁止的导入包括 `windhawk.dll`、`libc++.dll` 和 `libunwind.dll`；工具链及 headers 仅供构建，不分发进应用目录。
 
 ## 测试与交付
 
 `scripts/test.sh` 使用合成输入覆盖正常值、零可用、可用等于总量、零总量、缺失字段、重复字段、错误单位、空白差异、整数溢出和新鲜度推进；C 测试开启 AddressSanitizer / UndefinedBehaviorSanitizer。`tests/collector-lifecycle.py` 需在已运行的 WSL 执行，检查真实采集、锁和租约退出；输入不会写入公共仓库。
 
-进程集成验证覆盖 WSL 未安装、未运行、WSL 1、不支持的输出、超时、停止竞态及退出取消。Windows 实机验证覆盖交互、DPI、多屏、休眠恢复及长时间运行的 CPU、工作集和句柄数。
+进程集成验证覆盖 WSL 未安装、未运行、WSL 1、不支持的输出、超时、停止竞态及退出取消。Windows 实机验证覆盖交互、DPI、多屏、休眠恢复、Explorer 重启、注入失败回退、菜单、资源增量及长时间运行的 CPU、工作集和句柄数。
 
 构建入口应固定或记录工具链版本，允许缓存到仓库外，输出放 `build/` 或 `dist/`。不提交工具链、构建产物、真实配置、日志或用户采样。首次可运行版本再设置唯一版本来源并补充 README 中的真实命令。
 
