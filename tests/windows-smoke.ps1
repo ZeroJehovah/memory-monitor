@@ -34,7 +34,7 @@ function Panel-Rect {
  [void][MonitorTestNative]::GetWindowRect($viewer.MainWindowHandle,[ref]$rect)
  return $rect
 }
-function Assert-PanelPixelLayout([string]$Label,[int]$SizePercent=100,[switch]$StatusRow,[switch]$Dark,[switch]$EqualGaps) {
+function Assert-PanelPixelLayout([string]$Label,[int]$SizePercent=100,[switch]$StatusRow,[switch]$Dark,[switch]$EqualGaps,[int]$HighRows=-1) {
  $window=$viewer.MainWindowHandle
  $client=New-Object MonitorTestNative+Rect
  [void][MonitorTestNative]::GetClientRect($window,[ref]$client)
@@ -57,10 +57,16 @@ function Assert-PanelPixelLayout([string]$Label,[int]$SizePercent=100,[switch]$S
   for ($row=0;$row -lt 2;$row++) {
    $start=[int][Math]::Floor($height*$row/2); $end=[int][Math]::Floor($height*($row+1)/2)
    $ink=New-Object bool[] $width
+   $redIcon=$false; $redText=$false
    $iconTop=$height; $iconBottom=-1; $textTop=$height; $textBottom=-1; $textRight=-1
    for ($y=$start;$y -lt $end;$y++) {
     for ($x=0;$x -lt $width;$x++) {
-     if ($bitmap.GetPixel($x,$y).ToArgb() -eq $background) { continue }
+     $pixel=$bitmap.GetPixel($x,$y)
+     if ($pixel.ToArgb() -eq $background) { continue }
+     if ($HighRows -ge 0 -and [Math]::Abs($pixel.R-219) -lt 16 -and
+         [Math]::Abs($pixel.G-64) -lt 16 -and [Math]::Abs($pixel.B-64) -lt 16) {
+      if ($x -lt $textStart) { $redIcon=$true } else { $redText=$true }
+     }
      $ink[$x]=$true
      if ($x -lt $textStart) {
       $iconTop=[Math]::Min($iconTop,$y); $iconBottom=$y
@@ -71,6 +77,10 @@ function Assert-PanelPixelLayout([string]$Label,[int]$SizePercent=100,[switch]$S
    }
    if ($textRight -lt 0 -or $iconTop -ne $textTop -or $iconBottom -ne $textBottom) {
     throw "$Label row $row has icon y=$iconTop..$iconBottom and text y=$textTop..$textBottom"
+   }
+   $expectedRed=($HighRows -band (1 -shl $row)) -ne 0
+   if ($HighRows -ge 0 -and ($redIcon -ne $expectedRed -or $redText -ne $expectedRed)) {
+    throw "$Label row $row expected red=$expectedRed, saw icon=$redIcon text=$redText"
    }
    # The slash descends below all numeric glyphs. Its bottom pixels locate the first column separator.
    $slash=-1
@@ -115,13 +125,14 @@ function Wait-For([scriptblock]$Condition,[int]$Seconds=10) {
  do { if (& $Condition) { return }; Start-Sleep -Milliseconds 100 } while ([DateTime]::UtcNow-lt $deadline)
  throw ('Timed out. Title: '+(Title))
 }
-function Sample([int]$Sequence,[string]$Session='synthetic') {
- $text="format=1`nsession=$Session`nsequence=$Sequence`nsampled_at=100`ntotal_bytes=8589934592`navailable_bytes=6442450944`nwsl_version=2`n"
+function Sample([int]$Sequence,[string]$Session='synthetic',[long]$Available=6442450944) {
+ $text="format=1`nsession=$Session`nsequence=$Sequence`nsampled_at=100`ntotal_bytes=8589934592`navailable_bytes=$Available`nwsl_version=2`n"
  $temporary=Join-Path $directory 'next.tmp'; $target=Join-Path $directory 'wsl.snapshot'
  [IO.File]::WriteAllText($temporary,$text,(New-Object Text.UTF8Encoding($false)))
  if (-not [MonitorTestNative]::MoveFileEx($temporary,$target,1)) { throw 'Atomic snapshot replacement failed' }
 }
 try {
+ [IO.File]::WriteAllText((Join-Path $directory 'window.ini'),"[thresholds]`r`nwindows_percent=1`r`nwsl_percent=25`r`n")
  $viewer=Start-Process -FilePath $Exe -ArgumentList ('--data-dir "'+$directory+'"') -PassThru
  Wait-For { $viewer.Refresh(); $viewer.MainWindowHandle-ne 0 }
  Wait-For { Test-Path (Join-Path $directory 'viewer.lease') }
@@ -132,12 +143,12 @@ try {
  Sample 2
  Wait-For { (Title) -match 'WSL: +2\.0 / +8\.0 G  +25\.0%' }
  $passed.Add('freshness baseline and formula')
- Assert-PanelPixelLayout 'Light theme'
+ Assert-PanelPixelLayout 'Light theme' -HighRows 3
  $passed.Add('pixel-exact icon/text ink bounds and content-fit width (light)')
  [void][MonitorTestNative]::SendMessage($viewer.MainWindowHandle,0x111,[IntPtr]102,[IntPtr]::Zero)
  [void][MonitorTestNative]::UpdateWindow($viewer.MainWindowHandle)
  if ((Get-Content (Join-Path $directory 'window.ini') -Raw) -notmatch 'dark_theme=1') { throw 'Dark theme was not persisted' }
- Assert-PanelPixelLayout 'Dark theme' -Dark
+ Assert-PanelPixelLayout 'Dark theme' -Dark -HighRows 3
  [void][MonitorTestNative]::SendMessage($viewer.MainWindowHandle,0x111,[IntPtr]102,[IntPtr]::Zero)
  [void][MonitorTestNative]::UpdateWindow($viewer.MainWindowHandle)
  Assert-PanelPixelLayout 'Restored light theme'
@@ -186,7 +197,7 @@ try {
  $duplicate.Dispose(); $passed.Add('duplicate viewer exits without changing lease')
  Wait-For { (Title) -match 'WSL: - / - -$' }
  Wait-For { (Get-Content (Join-Path $directory 'viewer.log') -Raw) -match 'sample expired.*last_sequence=2' }
- Assert-PanelPixelLayout 'Stale placeholder' -StatusRow
+ Assert-PanelPixelLayout 'Stale placeholder' -StatusRow -HighRows 1
  if ((Title) -notmatch 'Windows: +[0-9]') { throw 'Windows updates stopped with WSL' }
  $passed.Add('stale data and independent Windows sampling')
  Sample 3
@@ -263,6 +274,17 @@ try {
  } finally { [Runtime.InteropServices.Marshal]::FreeHGlobal($ptr) }
  Assert-PanelPixelLayout 'Simulated 144 DPI' ([int](14400/$dpi))
  $passed.Add('simulated 150 percent DPI resize and pixel alignment')
+ # Both samples still display 25.0% and the same capacities. Only color changes.
+ Sample 10 -Available 6442450945
+ Wait-For {
+  if ((Title) -notmatch 'WSL: +2\.0 / +8\.0 G  +25\.0%') { return $false }
+  try { Assert-PanelPixelLayout 'One byte below threshold' ([int](14400/$dpi)) -HighRows 1; return $true } catch { return $false }
+ }
+ Sample 11
+ Wait-For {
+  try { Assert-PanelPixelLayout 'Exactly at threshold' ([int](14400/$dpi)) -HighRows 3; return $true } catch { return $false }
+ }
+ $passed.Add('independent thresholds, red text and icons, and color changes with identical rounded values')
  [void][MonitorTestNative]::PostMessage($viewer.MainWindowHandle,0x10,[IntPtr]::Zero,[IntPtr]::Zero)
  if (-not $viewer.WaitForExit(8000) -or $viewer.ExitCode-ne 0) { throw 'Viewer did not exit cleanly' }
  if (Test-Path (Join-Path $directory 'viewer.lease')) { throw 'Lease left behind after exit' }

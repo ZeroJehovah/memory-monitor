@@ -27,6 +27,7 @@ typedef struct {
 } mm_tracker;
 bool mm_memory_valid(mm_memory m);
 double mm_percent(mm_memory m);
+bool mm_high_usage(mm_memory m, unsigned threshold);
 bool mm_parse_u64(const char *s, uint64_t *out);
 bool mm_parse_meminfo(const char *text, size_t length, mm_memory *out);
 const char *mm_snapshot_error(const char *text, size_t length, mm_snapshot *out);

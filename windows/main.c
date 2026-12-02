@@ -24,6 +24,7 @@ enum { FIELD_COUNT=3, VALUE_CAP=24 };
 typedef struct {
     wchar_t values[FIELD_COUNT][VALUE_CAP]; /* Used, total, percent; each has one decimal. */
     bool valid;  /* Retain last numeric widths when drawing placeholders. */
+    bool high;
 } panel_row;
 typedef struct {
     int row_height, digit_width, point_width, field_width[FIELD_COUNT], suffix_width[FIELD_COUNT];
@@ -54,7 +55,8 @@ typedef struct {
     wchar_t config[PATH_CAP], distro[256];
     char lease_token[65];
     HINSTANCE instance;
-    HICON icons[2];
+    unsigned threshold[2];
+    HICON icons[2][2]; /* [row][normal or high] */
     HBRUSH background_brush;
     COLORREF text_color;
     HFONT font;
@@ -319,24 +321,23 @@ static void update_font(void) {
 }
 static void resize_window_to_layout(HWND window);
 static bool update_icons(void) {
-    int windows_resource=app.dark_theme?IDR_WINDOWS_DARK_ICON:IDR_WINDOWS_ICON;
-    int ubuntu_resource=app.dark_theme?IDR_UBUNTU_DARK_ICON:IDR_UBUNTU_ICON;
-    HICON fresh[2]={
-        (HICON)LoadImageW(app.instance,MAKEINTRESOURCEW(windows_resource),IMAGE_ICON,
-                          scale(15),scale(15),LR_DEFAULTCOLOR),
-        (HICON)LoadImageW(app.instance,MAKEINTRESOURCEW(ubuntu_resource),IMAGE_ICON,
-                          scale(15),scale(15),LR_DEFAULTCOLOR)
+    const int resources[2][2]={
+        {app.dark_theme?IDR_WINDOWS_DARK_ICON:IDR_WINDOWS_ICON, IDR_WINDOWS_HIGH_ICON},
+        {app.dark_theme?IDR_UBUNTU_DARK_ICON:IDR_UBUNTU_ICON, IDR_UBUNTU_HIGH_ICON}
     };
-    if (!fresh[0] || !fresh[1]) {
-        if (fresh[0]) DestroyIcon(fresh[0]);
-        if (fresh[1]) DestroyIcon(fresh[1]);
-        return false;
+    HICON fresh[2][2];
+    bool loaded=true;
+    for (int row=0;row<2;++row) for (int high=0;high<2;++high) {
+        fresh[row][high]=(HICON)LoadImageW(app.instance,MAKEINTRESOURCEW(resources[row][high]),
+                                           IMAGE_ICON,scale(15),scale(15),LR_DEFAULTCOLOR);
+        if (!fresh[row][high]) loaded=false;
     }
-    for (size_t i=0;i<ARRAY_COUNT(app.icons);++i) {
-        if (app.icons[i]) DestroyIcon(app.icons[i]);
-        app.icons[i]=fresh[i];
+    for (int row=0;row<2;++row) for (int high=0;high<2;++high) {
+        HICON unused=loaded?app.icons[row][high]:fresh[row][high];
+        if (unused) DestroyIcon(unused);
     }
-    return true;
+    if (loaded) memcpy(app.icons,fresh,sizeof fresh);
+    return loaded;
 }
 static bool update_theme_colors(void) {
     COLORREF color=app.dark_theme?RGB(32,33,36):RGB(255,255,255);
@@ -347,8 +348,9 @@ static bool update_theme_colors(void) {
     app.text_color=app.dark_theme?RGB(241,243,244):RGB(32,33,36);
     return true;
 }
-static void set_metrics(panel_row *row,mm_memory m) {
+static void set_metrics(panel_row *row,mm_memory m,unsigned threshold) {
     row->valid=true;
+    row->high=mm_high_usage(m,threshold);
     swprintf(row->values[0],VALUE_CAP,L"%.1f",(double)(m.total-m.available)/1073741824.0);
     swprintf(row->values[1],VALUE_CAP,L"%.1f",(double)m.total/1073741824.0);
     swprintf(row->values[2],VALUE_CAP,L"%.1f",mm_percent(m));
@@ -509,9 +511,10 @@ static void paint_panel(HDC target,RECT rect) {
     panel_layout layout=measure_layout(dc);
     FillRect(dc,&rect,app.background_brush);
     SetBkMode(dc,TRANSPARENT);
-    SetTextColor(dc,app.text_color);
-    for (int i=0;i<2;++i)
+    for (int i=0;i<2;++i) {
+        SetTextColor(dc,app.rows[i].high?RGB(219,64,64):app.text_color);
         draw_row_text(dc,&app.rows[i],&layout,layout.first_y+i*layout.row_step);
+    }
 
     /* Read the same pixels we will present, after GDI has finished drawing both rows. */
     GdiFlush();
@@ -530,7 +533,7 @@ static void paint_panel(HDC target,RECT rect) {
         }
         int size=bottom-top+1;
         if (size<=0) { size=scale(13); top=y0+(layout.row_height-size)/2; }
-        DrawIconEx(dc,layout.gap,top,app.icons[i],size,size,0,NULL,DI_NORMAL);
+        DrawIconEx(dc,layout.gap,top,app.icons[i][app.rows[i].high],size,size,0,NULL,DI_NORMAL);
     }
     BitBlt(target,0,0,width,height,dc,0,0,SRCCOPY);
     SelectObject(dc,old_font);
@@ -555,9 +558,9 @@ static void refresh_text(void) {
     if (app.dragging) { app.drag_refresh_pending=true; return; }
     panel_row rows[2];
     memcpy(rows,app.rows,sizeof rows);
-    rows[0].valid=false; rows[1].valid=false;
-    if (win_ok && !win_stale) set_metrics(&rows[0],win);
-    if (!overdue && !lease_failed && t.status==MM_OK) set_metrics(&rows[1],t.sample.memory);
+    for (int i=0;i<2;++i) { rows[i].valid=false; rows[i].high=false; }
+    if (win_ok && !win_stale) set_metrics(&rows[0],win,app.threshold[0]);
+    if (!overdue && !lease_failed && t.status==MM_OK) set_metrics(&rows[1],t.sample.memory,app.threshold[1]);
     if (!app.has_title || memcmp(rows,app.rows,sizeof rows)!=0) {
         bool layout_changed=false;
         for (int field=0;field<FIELD_COUNT;++field) {
@@ -591,7 +594,9 @@ static void publish_taskbar(void) {
             swprintf(rows[i],ARRAY_COUNT(rows[i]),L"%*ls/%*ls %*ls",
                      used,L"-",total+1,L"-",percent+1,L"-");
     }
-    swprintf(caption,ARRAY_COUNT(caption),L"%ls\n%ls",rows[0],rows[1]);
+    swprintf(caption,ARRAY_COUNT(caption),L"%lc%ls\n%lc%ls",
+             app.rows[0].high?TASKBAR_HIGH:TASKBAR_NORMAL,rows[0],
+             app.rows[1].high?TASKBAR_HIGH:TASKBAR_NORMAL,rows[1]);
     GetWindowTextW(app.feed,old,ARRAY_COUNT(old));
     if (wcscmp(old,caption)) SetWindowTextW(app.feed,caption);
     SetPropW(app.feed,TASKBAR_TICK,(HANDLE)(UINT_PTR)(GetTickCount()|1u));
@@ -869,6 +874,18 @@ static LRESULT CALLBACK window_proc(HWND window, UINT msg, WPARAM w, LPARAM l) {
     default: return DefWindowProcW(window,msg,w,l);
     }
 }
+static unsigned read_threshold(const wchar_t *key) {
+    wchar_t text[16];
+    DWORD length=GetPrivateProfileStringW(L"thresholds",key,L"",text,ARRAY_COUNT(text),app.config);
+    if (!length) WritePrivateProfileStringW(L"thresholds",key,L"90",app.config);
+    if (!length || length>3) return 90;
+    unsigned value=0;
+    for (DWORD i=0;i<length;++i) {
+        if (text[i]<L'0' || text[i]>L'9') return 90;
+        value=value*10+(unsigned)(text[i]-L'0');
+    }
+    return value>=1 && value<=100 ? value : 90;
+}
 static bool configure(int count, wchar_t **args) {
     wchar_t exe[PATH_CAP];
     DWORD length=GetModuleFileNameW(NULL,exe,PATH_CAP);
@@ -905,6 +922,8 @@ static bool configure(int count, wchar_t **args) {
     app.ui_scale=normalize_ui_scale(GetPrivateProfileIntW(L"window",L"ui_scale_percent",100,app.config));
     app.prefer_taskbar=GetPrivateProfileIntW(L"window",L"taskbar",0,app.config)!=0;
     app.dark_theme=GetPrivateProfileIntW(L"window",L"dark_theme",0,app.config)!=0;
+    app.threshold[0]=read_threshold(L"windows_percent");
+    app.threshold[1]=read_threshold(L"wsl_percent");
     if (!*app.distro) GetPrivateProfileStringW(L"collector",L"distribution",L"",app.distro,256,app.config);
     else WritePrivateProfileStringW(L"collector",L"distribution",app.distro,app.config);
     LARGE_INTEGER counter; QueryPerformanceCounter(&counter);
@@ -969,7 +988,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE previous,LPWSTR command,int sho
     diagnostics_stop();
     CloseHandle(app.stop); ReleaseMutex(app.mutex); CloseHandle(app.mutex);
     if (app.font) DeleteObject(app.font);
-    for (size_t i=0;i<ARRAY_COUNT(app.icons);++i) if (app.icons[i]) DestroyIcon(app.icons[i]);
+    for (int row=0;row<2;++row) for (int high=0;high<2;++high) DestroyIcon(app.icons[row][high]);
     if (app.background_brush) DeleteObject(app.background_brush);
     DeleteCriticalSection(&app.lock);
     return 0;

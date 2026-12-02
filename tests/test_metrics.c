@@ -12,6 +12,13 @@ int main(void) {
     m.available=m.total; assert(mm_percent(m)==0.0);
     m.total=0; assert(!mm_memory_valid(m));
     m=(mm_memory){32ULL<<30,8ULL<<30}; assert(mm_percent(m)==75.0);
+    assert(!mm_high_usage((mm_memory){10000,1004},90)); /* 89.96%, displayed as 90.0% */
+    assert(mm_high_usage((mm_memory){10000,1000},90));
+    assert(mm_high_usage((mm_memory){10000,999},90));
+    assert(!mm_high_usage((mm_memory){1001,101},90));
+    assert(mm_high_usage((mm_memory){UINT64_MAX,0},100));
+    assert(!mm_high_usage((mm_memory){UINT64_MAX,1},100));
+    assert(!mm_high_usage((mm_memory){0,0},1));
     uint64_t n;
     assert(mm_parse_u64("18446744073709551615",&n) && n==UINT64_MAX);
     assert(!mm_parse_u64("18446744073709551616",&n));

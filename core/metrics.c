@@ -5,6 +5,12 @@ bool mm_memory_valid(mm_memory m) { return m.total > 0 && m.available <= m.total
 double mm_percent(mm_memory m) {
     return mm_memory_valid(m) ? 100.0 * (double)(m.total - m.available) / (double)m.total : 0.0;
 }
+bool mm_high_usage(mm_memory m, unsigned threshold) {
+    if (!mm_memory_valid(m) || threshold < 1 || threshold > 100) return false;
+    /* available <= floor(total * (100 - threshold) / 100), without uint64 overflow. */
+    unsigned remaining = 100 - threshold;
+    return m.available <= (m.total / 100) * remaining + (m.total % 100) * remaining / 100;
+}
 bool mm_parse_u64(const char *s, uint64_t *out) {
     uint64_t n = 0;
     if (!s || !*s) return false;

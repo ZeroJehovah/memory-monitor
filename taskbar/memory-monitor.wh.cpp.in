@@ -19,6 +19,7 @@
 #endif
 
 #include <winrt/Windows.UI.Xaml.Input.h>
+#include <winrt/Windows.UI.h>
 #include <winrt/Windows.UI.Xaml.Markup.h>
 #include <winrt/Windows.UI.Xaml.Automation.h>
 #include <atomic>
@@ -52,6 +53,8 @@ using namespace winrt::Windows::UI::Xaml::Media;
 
 [[clang::no_destroy]] static Grid g_panel{nullptr};
 [[clang::no_destroy]] static TextBlock g_rows[2]{nullptr,nullptr};
+[[clang::no_destroy]] static SolidColorBrush g_highBrush{nullptr};
+static bool g_high[2]{};
 [[clang::no_destroy]] static MenuFlyout g_menu{nullptr};
 [[clang::no_destroy]] static std::array<MenuFlyoutItem::Click_revoker,3> g_menuClicks;
 static winrt::event_token g_menuToken{};
@@ -379,6 +382,8 @@ static void ReleaseOwnedXaml() {
         if (g_menu) { g_menu.Hide(); g_menu=nullptr; }
         g_rows[0]=nullptr;
         g_rows[1]=nullptr;
+        g_highBrush=nullptr;
+        g_high[0]=g_high[1]=false;
         g_feed=nullptr;
         auto parentElement =
             VisualTreeHelper::GetParent(g_panel).try_as<FrameworkElement>();
@@ -439,15 +444,25 @@ static void RefreshPanel() {
     if (stamp && (GetTickCount()|1u)-stamp < 3000)
         GetWindowTextW(feed,caption,static_cast<int>(std::size(caption)));
     wchar_t* second=wcschr(caption,L'\n');
-    if (!second || second==caption || !second[1]) {
+    if (!second || second-caption<2 || !second[1] || !second[2] ||
+        (caption[0]!=TASKBAR_NORMAL && caption[0]!=TASKBAR_HIGH) ||
+        (second[1]!=TASKBAR_NORMAL && second[1]!=TASKBAR_HIGH)) {
         if (g_feed && g_menu) g_menu.Hide();
         g_panel.Visibility(Visibility::Collapsed);
         g_feed=nullptr;
         return;
     }
     *second++=0;
-    if (g_rows[0].Text()!=caption) g_rows[0].Text(caption);
-    if (g_rows[1].Text()!=second) g_rows[1].Text(second);
+    const wchar_t* lines[]={caption,second};
+    for (int i=0;i<2;++i) {
+        const bool high=lines[i][0]==TASKBAR_HIGH;
+        if (high!=g_high[i]) {
+            if (high) g_rows[i].Foreground(g_highBrush);
+            else g_rows[i].ClearValue(TextBlock::ForegroundProperty());
+            g_high[i]=high;
+        }
+        if (g_rows[i].Text()!=lines[i]+1) g_rows[i].Text(lines[i]+1);
+    }
     g_panel.Visibility(Visibility::Visible);
     g_feed=feed;
     if (g_panel.ActualWidth()>0 && g_panel.ActualHeight()>0 && g_panel.IsLoaded())
@@ -514,10 +529,10 @@ static void AddMemoryPanel(void* param) {
             <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
             <Grid.ColumnDefinitions><ColumnDefinition Width="12"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
             <Path Grid.Row="0" Width="12" Height="12" Stretch="Uniform" VerticalAlignment="Center"
-                  Fill="{ThemeResource SystemControlForegroundBaseHighBrush}"
+                  Fill="{Binding Foreground, ElementName=WinRow}"
                   Data="M0,0 H5 V5 H0 Z M7,0 H12 V5 H7 Z M0,7 H5 V12 H0 Z M7,7 H12 V12 H7 Z"/>
             <Path Grid.Row="1" Width="12" Height="12" Stretch="Uniform" VerticalAlignment="Center"
-                  Fill="{ThemeResource SystemControlForegroundBaseHighBrush}" Data="@UBUNTU_PATH@"/>
+                  Fill="{Binding Foreground, ElementName=WslRow}" Data="@UBUNTU_PATH@"/>
             <TextBlock Grid.Row="0" Grid.Column="1" x:Name="WinRow" FontFamily="Consolas" FontSize="13" TextWrapping="NoWrap"/>
             <TextBlock Grid.Row="1" Grid.Column="1" x:Name="WslRow" FontFamily="Consolas" FontSize="13" TextWrapping="NoWrap"/>
           </Grid>
@@ -525,6 +540,7 @@ static void AddMemoryPanel(void* param) {
     auto view=Markup::XamlReader::Load(markup).as<Grid>();
     g_rows[0]=view.FindName(L"WinRow").as<TextBlock>();
     g_rows[1]=view.FindName(L"WslRow").as<TextBlock>();
+    g_highBrush=SolidColorBrush(winrt::Windows::UI::Color{255,219,64,64});
     // Use the advance of one digit in the actual font for both outside gaps.
     TextBlock measure;
     measure.FontFamily(g_rows[0].FontFamily());

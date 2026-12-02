@@ -80,6 +80,8 @@ def main() -> None:
             ("ubuntu", "#202124", "ubuntu"),
             ("windows", "#F1F3F4", "windows-dark"),
             ("ubuntu", "#F1F3F4", "ubuntu-dark"),
+            ("windows", "#DB4040", "windows-high"),
+            ("ubuntu", "#DB4040", "ubuntu-high"),
         )
         for name, foreground, output_name in variants:
             make_icon(browser, name, foreground, output_name, directory)
