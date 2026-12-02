@@ -16,10 +16,11 @@ printf '#define MM_VERSION "%s"\n#define MM_VERSION_NUM %s,%s,%s,0\n' \
     "$repo/windows/main.c" "$repo/core/metrics.c" "$build/resource.o" \
     -municode -mwindows -static -Wl,--gc-sections -Wl,--no-insert-timestamp -s \
     -luser32 -lgdi32 -lshell32 -ladvapi32 -lole32 -o "$output/MemoryMonitor.exe"
-mkdir -p "$output/scripts" "$output/wsl"
+mkdir -p "$output/scripts" "$output/wsl" "$output/assets/icons"
 cp -- "$repo/scripts/start.sh" "$repo/scripts/launch.ps1" "$repo/scripts/measure.ps1" "$output/scripts/"
 cp -- "$repo/wsl/collector.sh" "$repo/wsl/collector-lib.sh" "$output/wsl/"
 cp -- "$repo/VERSION" "$repo/README.md" "$output/"
+cp -a -- "$repo/assets/icons/." "$output/assets/icons/"
 "$toolchain/bin/x86_64-w64-mingw32-objdump" -p "$output/MemoryMonitor.exe" > "$build/pe-imports.txt"
 sha256sum "$output/MemoryMonitor.exe"
 printf 'Built %s\n' "$output/MemoryMonitor.exe"

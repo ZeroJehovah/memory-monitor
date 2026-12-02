@@ -3,5 +3,7 @@
 
 #define IDR_WINDOWS_ICON 201
 #define IDR_UBUNTU_ICON 202
+#define IDR_WINDOWS_DARK_ICON 203
+#define IDR_UBUNTU_DARK_ICON 204
 
 #endif

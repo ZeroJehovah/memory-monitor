@@ -30,16 +30,16 @@ def find_chromium() -> str:
     raise SystemExit("Set CHROMIUM or install Chromium/Google Chrome to render SVG icons.")
 
 
-def make_icon(browser: str, name: str, temporary: Path) -> None:
+def make_icon(browser: str, name: str, foreground: str, output_name: str, temporary: Path) -> None:
     source = ASSETS / f"{name}.svg"
     tree = ET.parse(source)
     root = tree.getroot()
     root.set("width", str(RENDER_SIZE))
     root.set("height", str(RENDER_SIZE))
-    root.set("fill", "#202124")
+    root.set("fill", foreground)
 
-    svg_path = temporary / f"{name}.svg"
-    png_path = temporary / f"{name}.png"
+    svg_path = temporary / f"{output_name}.svg"
+    png_path = temporary / f"{output_name}.png"
     tree.write(svg_path, encoding="utf-8", xml_declaration=True)
     subprocess.run(
         [
@@ -62,17 +62,23 @@ def make_icon(browser: str, name: str, temporary: Path) -> None:
     with Image.open(png_path) as rendered:
         image = rendered.convert("RGBA").crop((0, 0, RENDER_SIZE, RENDER_SIZE))
     if image.size != (RENDER_SIZE, RENDER_SIZE) or image.getbbox() is None:
-        raise SystemExit(f"Chromium produced an empty or incomplete {name} icon.")
-    image.save(ASSETS / f"{name}.ico", format="ICO", sizes=[(size, size) for size in SIZES])
+        raise SystemExit(f"Chromium produced an empty or incomplete {output_name} icon.")
+    image.save(ASSETS / f"{output_name}.ico", format="ICO", sizes=[(size, size) for size in SIZES])
 
 
 def main() -> None:
     browser = find_chromium()
     with tempfile.TemporaryDirectory(prefix="memory-monitor-icons-") as temporary:
         directory = Path(temporary)
-        for name in ("windows", "ubuntu"):
-            make_icon(browser, name, directory)
-            print(f"Generated assets/icons/{name}.ico")
+        variants = (
+            ("windows", "#202124", "windows"),
+            ("ubuntu", "#202124", "ubuntu"),
+            ("windows", "#F1F3F4", "windows-dark"),
+            ("ubuntu", "#F1F3F4", "ubuntu-dark"),
+        )
+        for name, foreground, output_name in variants:
+            make_icon(browser, name, foreground, output_name, directory)
+            print(f"Generated assets/icons/{output_name}.ico")
 
 
 if __name__ == "__main__":

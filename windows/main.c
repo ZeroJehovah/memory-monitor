@@ -12,6 +12,10 @@
 #define WM_SAMPLE (WM_APP + 1)
 #define ID_EXIT 100
 #define ID_ABOUT 101
+#define ID_THEME_DARK 102
+#define ID_SIZE_SMALL 103
+#define ID_SIZE_NORMAL 104
+#define ID_SIZE_LARGE 105
 #define PATH_CAP 1024
 #define ARRAY_COUNT(a) (sizeof(a)/sizeof((a)[0]))
 enum discovery { DISC_UNKNOWN, DISC_RUNNING, DISC_STOPPED, DISC_ABSENT, DISC_WSL1, DISC_NO_SELECTION };
@@ -27,11 +31,17 @@ typedef struct {
     bool lease_failed;
     LONG generation;
     bool duplicate;
+    bool dark_theme, dragging, drag_refresh_pending;
+    int ui_scale, number_width, wheel_delta;
+    POINT drag_start;
+    RECT drag_window_start;
     wchar_t data_dir[PATH_CAP], snapshot[PATH_CAP], lease[PATH_CAP], lease_tmp[PATH_CAP];
     wchar_t config[PATH_CAP], distro[256];
     char lease_token[65];
     HINSTANCE instance;
     HICON icons[2];
+    HBRUSH background_brush;
+    COLORREF text_color;
     HFONT font;
     UINT dpi;
     wchar_t lines[2][256];
@@ -239,18 +249,27 @@ static DWORD WINAPI discovery_worker(void *unused) {
     return 0;
 }
 
-static int scale(int value) { return MulDiv(value,(int)app.dpi,96); }
+static int normalize_ui_scale(int value) {
+    if (value==80 || value==100 || value==120) return value;
+    return 100;
+}
+static int scale(int value) {
+    return MulDiv(MulDiv(value,(int)app.dpi,96),app.ui_scale,100);
+}
 static void update_font(void) {
     HFONT fresh=CreateFontW(-scale(15),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,
                             OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
     if (fresh) { if (app.font) DeleteObject(app.font); app.font=fresh; }
 }
+static void resize_window_to_layout(HWND window);
 static bool update_icons(void) {
+    int windows_resource=app.dark_theme?IDR_WINDOWS_DARK_ICON:IDR_WINDOWS_ICON;
+    int ubuntu_resource=app.dark_theme?IDR_UBUNTU_DARK_ICON:IDR_UBUNTU_ICON;
     HICON fresh[2]={
-        (HICON)LoadImageW(app.instance,MAKEINTRESOURCEW(IDR_WINDOWS_ICON),IMAGE_ICON,
-                          scale(20),scale(20),LR_DEFAULTCOLOR),
-        (HICON)LoadImageW(app.instance,MAKEINTRESOURCEW(IDR_UBUNTU_ICON),IMAGE_ICON,
-                          scale(20),scale(20),LR_DEFAULTCOLOR)
+        (HICON)LoadImageW(app.instance,MAKEINTRESOURCEW(windows_resource),IMAGE_ICON,
+                          scale(15),scale(15),LR_DEFAULTCOLOR),
+        (HICON)LoadImageW(app.instance,MAKEINTRESOURCEW(ubuntu_resource),IMAGE_ICON,
+                          scale(15),scale(15),LR_DEFAULTCOLOR)
     };
     if (!fresh[0] || !fresh[1]) {
         if (fresh[0]) DestroyIcon(fresh[0]);
@@ -263,11 +282,95 @@ static bool update_icons(void) {
     }
     return true;
 }
+static bool update_theme_colors(void) {
+    COLORREF color=app.dark_theme?RGB(32,33,36):RGB(255,255,255);
+    HBRUSH fresh=CreateSolidBrush(color);
+    if (!fresh) return false;
+    if (app.background_brush) DeleteObject(app.background_brush);
+    app.background_brush=fresh;
+    app.text_color=app.dark_theme?RGB(241,243,244):RGB(32,33,36);
+    return true;
+}
+static int memory_field_width(double value) {
+    wchar_t text[64];
+    int length=swprintf(text,ARRAY_COUNT(text),L"%.1f",value);
+    if (length<0) return 2;
+    wchar_t *decimal=wcschr(text,L'.');
+    if (!decimal) decimal=wcschr(text,L',');
+    size_t integer_digits=decimal?(size_t)(decimal-text):wcslen(text);
+    return integer_digits>16?16:(int)integer_digits;
+}
 static void memory_line(wchar_t *out, size_t count, mm_memory m) {
-    swprintf(out,count,L"%.2f / %.2f GiB   %.1f%%",
-             (double)(m.total-m.available)/1073741824.0,(double)m.total/1073741824.0,mm_percent(m));
+    int field_width=app.number_width+2;
+    swprintf(out,count,L"%*.*f / %*.*f G  %*.*f%%",
+             field_width,1,(double)(m.total-m.available)/1073741824.0,
+             field_width,1,(double)m.total/1073741824.0,
+             field_width,1,mm_percent(m));
+}
+static void update_number_width(mm_memory win,bool win_ok,const mm_tracker *tracker) {
+    int width=app.number_width;
+    if (win_ok) {
+        double total=(double)win.total/1073741824.0;
+        double used=(double)(win.total-win.available)/1073741824.0;
+        int total_width=memory_field_width(total), used_width=memory_field_width(used);
+        int percent_width=memory_field_width(mm_percent(win));
+        if (total_width>width) width=total_width;
+        if (used_width>width) width=used_width;
+        if (percent_width>width) width=percent_width;
+    }
+    if (tracker->status==MM_OK) {
+        double total=(double)tracker->sample.memory.total/1073741824.0;
+        double used=(double)(tracker->sample.memory.total-tracker->sample.memory.available)/1073741824.0;
+        int total_width=memory_field_width(total), used_width=memory_field_width(used);
+        int percent_width=memory_field_width(mm_percent(tracker->sample.memory));
+        if (total_width>width) width=total_width;
+        if (used_width>width) width=used_width;
+        if (percent_width>width) width=percent_width;
+    }
+    if (width>app.number_width) {
+        app.number_width=width;
+        if (app.window) resize_window_to_layout(app.window);
+    }
+}
+static int text_width(HDC dc,const wchar_t *text) {
+    SIZE size={0};
+    return GetTextExtentPoint32W(dc,text,(int)wcslen(text),&size)?size.cx:0;
+}
+static void window_dimensions(int *width,int *height) {
+    static const wchar_t *states[]={
+        L"— 采样失败或数据过期",L"— 采集文件写入失败",L"— 快照格式错误",
+        L"— 文件读取失败或超时",L"— WSL 1 不支持",L"— 未安装或未注册",
+        L"— 发行版未运行",L"— 数据过期（99999秒）",L"— 等待采集脚本更新"
+    };
+    HWND measure_window=app.window;
+    HDC dc=GetDC(measure_window);
+    if (!dc) { measure_window=NULL; dc=GetDC(NULL); }
+    if (!dc) { *width=scale(240); *height=scale(54); return; }
+    HGDIOBJ old_font=app.font?SelectObject(dc,app.font):NULL;
+    TEXTMETRICW metrics={0};
+    GetTextMetricsW(dc,&metrics);
+    uint64_t max_integer=0;
+    for (int i=0;i<app.number_width;++i) max_integer=max_integer*10+9;
+    double max_value=(double)max_integer+0.9;
+    wchar_t memory_sample[128];
+    int field_width=app.number_width+2;
+    swprintf(memory_sample,ARRAY_COUNT(memory_sample),L"%*.*f / %*.*f G  %*.*f%%",
+             field_width,1,max_value,field_width,1,max_value,
+             field_width,1,100.0);
+    int content_width=text_width(dc,memory_sample);
+    for (size_t i=0;i<ARRAY_COUNT(states);++i) {
+        int candidate=text_width(dc,states[i]);
+        if (candidate>content_width) content_width=candidate;
+    }
+    if (old_font) SelectObject(dc,old_font);
+    ReleaseDC(measure_window,dc);
+    int icon=scale(15), row_height=metrics.tmHeight>icon?metrics.tmHeight:icon;
+    int padding_x=scale(8), padding_y=scale(6), icon_gap=scale(7), row_gap=scale(3);
+    *width=2*scale(1)+2*padding_x+icon+icon_gap+content_width;
+    *height=2*scale(1)+2*padding_y+2*row_height+row_gap;
 }
 static void refresh_text(void) {
+    if (app.dragging) { app.drag_refresh_pending=true; return; }
     wchar_t lines[2][256];
     EnterCriticalSection(&app.lock);
     mm_memory win=app.windows; bool win_ok=app.windows_ok;
@@ -275,23 +378,26 @@ static void refresh_text(void) {
     mm_tracker t=app.tracker; enum discovery d=app.discovery; bool lease_failed=app.lease_failed;
     LeaveCriticalSection(&app.lock);
     uint64_t now=GetTickCount64();
-    if (win_ok && now-win_at<3000) memory_line(lines[0],256,win);
-    else wcscpy(lines[0],L"—   采样失败或数据过期");
     if (t.status==MM_OK || t.status==MM_WAITING) mm_expire(&t,now);
     if (file_started && now-file_started>2000) {
         if (app.threads[1]) CancelSynchronousIo(app.threads[1]);
         t.status=MM_READ_ERROR;
     }
-    if (lease_failed) wcscpy(lines[1],L"—   采集会话文件写入失败");
+    update_number_width(win,win_ok,&t);
+    if (win_ok && now-win_at<3000) memory_line(lines[0],256,win);
+    else wcscpy(lines[0],L"— 采样失败或数据过期");
+    if (lease_failed) wcscpy(lines[1],L"— 采集文件写入失败");
     else if (t.status==MM_OK) memory_line(lines[1],256,t.sample.memory);
-    else if (t.status==MM_INVALID) wcscpy(lines[1],L"—   采样文件格式错误");
-    else if (t.status==MM_READ_ERROR) wcscpy(lines[1],L"—   文件读取失败或超时");
-    else if (t.status==MM_UNSUPPORTED || d==DISC_WSL1) wcscpy(lines[1],L"—   WSL 1 暂不支持");
-    else if (d==DISC_ABSENT) wcscpy(lines[1],L"—   未安装或发行版未注册");
-    else if (d==DISC_STOPPED) wcscpy(lines[1],L"—   发行版未运行");
+    else if (t.status==MM_INVALID) wcscpy(lines[1],L"— 快照格式错误");
+    else if (t.status==MM_READ_ERROR) wcscpy(lines[1],L"— 文件读取失败或超时");
+    else if (t.status==MM_UNSUPPORTED || d==DISC_WSL1) wcscpy(lines[1],L"— WSL 1 不支持");
+    else if (d==DISC_ABSENT) wcscpy(lines[1],L"— 未安装或未注册");
+    else if (d==DISC_STOPPED) wcscpy(lines[1],L"— 发行版未运行");
     else if (t.status==MM_STALE) {
-        swprintf(lines[1],256,L"—   数据过期（%llu 秒未更新）",(unsigned long long)((now-t.observed_at)/1000));
-    } else wcscpy(lines[1],L"—   等待采集脚本更新");
+        uint64_t seconds=(now-t.observed_at)/1000;
+        if (seconds>99999) seconds=99999;
+        swprintf(lines[1],256,L"— 数据过期（%llu秒）",(unsigned long long)seconds);
+    } else wcscpy(lines[1],L"— 等待采集脚本更新");
     if (wcscmp(lines[0],app.lines[0]) || wcscmp(lines[1],app.lines[1])) {
         wcscpy(app.lines[0],lines[0]); wcscpy(app.lines[1],lines[1]);
         wchar_t title[640];
@@ -318,6 +424,131 @@ static void save_position(HWND window) {
     swprintf(text,32,L"%ld",r.left); WritePrivateProfileStringW(L"window",L"x",text,app.config);
     swprintf(text,32,L"%ld",r.top); WritePrivateProfileStringW(L"window",L"y",text,app.config);
 }
+static void save_ui_settings(void) {
+    wchar_t text[16];
+    swprintf(text,ARRAY_COUNT(text),L"%d",app.ui_scale);
+    WritePrivateProfileStringW(L"window",L"ui_scale_percent",text,app.config);
+    swprintf(text,ARRAY_COUNT(text),L"%d",app.dark_theme?1:0);
+    WritePrivateProfileStringW(L"window",L"dark_theme",text,app.config);
+}
+static void resize_window_to_layout(HWND window) {
+    RECT rect;
+    int width,height;
+    if (!GetWindowRect(window,&rect)) return;
+    window_dimensions(&width,&height);
+    SetWindowPos(window,HWND_TOPMOST,rect.left,rect.top,width,height,SWP_NOACTIVATE);
+    keep_visible(window);
+    save_position(window);
+    InvalidateRect(window,NULL,FALSE);
+}
+static void apply_theme(HWND window,bool dark) {
+    bool old_theme=app.dark_theme;
+    HBRUSH fresh;
+    if (old_theme==dark) return;
+    app.dark_theme=dark;
+    fresh=CreateSolidBrush(dark?RGB(32,33,36):RGB(255,255,255));
+    if (!fresh || !update_icons()) {
+        if (fresh) DeleteObject(fresh);
+        app.dark_theme=old_theme;
+        return;
+    }
+    if (app.background_brush) DeleteObject(app.background_brush);
+    app.background_brush=fresh;
+    app.text_color=dark?RGB(241,243,244):RGB(32,33,36);
+    save_ui_settings();
+    InvalidateRect(window,NULL,FALSE);
+}
+static void apply_ui_scale(HWND window,int value) {
+    int old_scale=app.ui_scale;
+    value=normalize_ui_scale(value);
+    if (old_scale==value) return;
+    app.ui_scale=value;
+    update_font();
+    if (!update_icons()) {
+        app.ui_scale=old_scale;
+        update_font();
+        update_icons();
+        return;
+    }
+    resize_window_to_layout(window);
+    save_ui_settings();
+}
+static int ui_scale_from_command(UINT command) {
+    if (command==ID_SIZE_SMALL) return 80;
+    if (command==ID_SIZE_NORMAL) return 100;
+    if (command==ID_SIZE_LARGE) return 120;
+    return 0;
+}
+static void append_size_menu(HMENU menu) {
+    HMENU submenu=CreatePopupMenu();
+    if (!submenu) return;
+    struct { UINT id; int value; const wchar_t *label; } items[]={
+        {ID_SIZE_SMALL,80,L"小（80%）"},
+        {ID_SIZE_NORMAL,100,L"标准（100%）"},
+        {ID_SIZE_LARGE,120,L"大（120%）"}
+    };
+    for (size_t i=0;i<ARRAY_COUNT(items);++i) {
+        UINT flags=MF_STRING;
+        if (app.ui_scale==items[i].value) flags|=MF_CHECKED;
+        AppendMenuW(submenu,flags,items[i].id,items[i].label);
+    }
+    if (!AppendMenuW(menu,MF_POPUP,(UINT_PTR)submenu,L"窗口大小")) DestroyMenu(submenu);
+}
+static void handle_menu_command(HWND window,UINT command) {
+    int scale_value;
+    if (command==ID_EXIT) { PostMessageW(window,WM_CLOSE,0,0); return; }
+    if (command==ID_ABOUT) {
+        MessageBoxW(window,
+            L"显示：已用 / 总量 G · 百分比\n左键拖动；右键可切换亮暗主题和窗口大小，滚轮也可调节大小。\n\nWSL 脚本每 5 秒发布快照，15 秒未更新即过期。\n关闭窗口后采集脚本自动退出。\n再次启动采集请从已运行的 WSL 执行 scripts/start.sh。\n\n预览版：未注册服务或开机启动。",
+            L"内存监控悬浮窗",MB_OK);
+        return;
+    }
+    if (command==ID_THEME_DARK) { apply_theme(window,!app.dark_theme); return; }
+    scale_value=ui_scale_from_command(command);
+    if (scale_value) apply_ui_scale(window,scale_value);
+}
+static void adjust_ui_scale_from_wheel(HWND window,int delta) {
+    static const int choices[]={80,100,120};
+    int index=app.ui_scale==80?0:app.ui_scale==120?2:1;
+    app.wheel_delta+=delta;
+    while (app.wheel_delta>=WHEEL_DELTA) {
+        if (index<2) ++index;
+        app.wheel_delta-=WHEEL_DELTA;
+    }
+    while (app.wheel_delta<=-WHEEL_DELTA) {
+        if (index>0) --index;
+        app.wheel_delta+=WHEEL_DELTA;
+    }
+    apply_ui_scale(window,choices[index]);
+}
+static void finish_drag_move(HWND window) {
+    if (!app.dragging) return;
+    app.dragging=false;
+    ReleaseCapture();
+    keep_visible(window);
+    save_position(window);
+    if (app.drag_refresh_pending) {
+        app.drag_refresh_pending=false;
+        refresh_text();
+    }
+}
+static void show_context_menu(HWND window,POINT point) {
+    HMENU menu=CreatePopupMenu();
+    UINT flags=MF_STRING;
+    UINT chosen;
+    if (!menu) return;
+    if (app.dark_theme) flags|=MF_CHECKED;
+    AppendMenuW(menu,flags,ID_THEME_DARK,L"暗色主题");
+    append_size_menu(menu);
+    AppendMenuW(menu,MF_SEPARATOR,0,NULL);
+    AppendMenuW(menu,MF_STRING,ID_ABOUT,L"使用说明");
+    AppendMenuW(menu,MF_STRING,ID_EXIT,L"退出");
+    SetForegroundWindow(window);
+    chosen=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON|TPM_WORKAREA,
+                          point.x,point.y,0,window,NULL);
+    DestroyMenu(menu);
+    if (chosen) handle_menu_command(window,chosen);
+}
 static LRESULT CALLBACK window_proc(HWND window, UINT msg, WPARAM w, LPARAM l) {
     switch(msg) {
     case WM_CREATE: app.window=window; return 0;
@@ -325,41 +556,68 @@ static LRESULT CALLBACK window_proc(HWND window, UINT msg, WPARAM w, LPARAM l) {
     case WM_PAINT: {
         PAINTSTRUCT ps; HDC dc=BeginPaint(window,&ps);
         RECT rect; GetClientRect(window,&rect);
-        FillRect(dc,&rect,GetSysColorBrush(COLOR_WINDOW));
+        FillRect(dc,&rect,app.background_brush?app.background_brush:GetSysColorBrush(COLOR_WINDOW));
         HFONT old=SelectObject(dc,app.font);
-        SetBkMode(dc,TRANSPARENT); SetTextColor(dc,GetSysColor(COLOR_WINDOWTEXT));
+        TEXTMETRICW metrics={0}; GetTextMetricsW(dc,&metrics);
+        SetBkMode(dc,TRANSPARENT); SetTextColor(dc,app.text_color);
+        int icon=scale(15), row_height=metrics.tmHeight>icon?metrics.tmHeight:icon;
+        int padding_x=scale(8), padding_y=scale(6), icon_gap=scale(7), row_gap=scale(3);
         for (int i=0;i<2;++i) {
-            RECT line={scale(40),scale(7+i*26),rect.right-scale(8),scale(32+i*26)};
-            DrawIconEx(dc,scale(10),scale(9+i*26),app.icons[i],scale(20),scale(20),
-                       0,NULL,DI_NORMAL);
+            int top=padding_y+i*(row_height+row_gap);
+            int icon_y=top+(row_height-icon)/2;
+            RECT line={padding_x+icon+icon_gap,top,rect.right-padding_x,top+row_height};
+            DrawIconEx(dc,padding_x,icon_y,app.icons[i],icon,icon,0,NULL,DI_NORMAL);
             DrawTextW(dc,app.lines[i],-1,&line,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX);
         }
         SelectObject(dc,old); EndPaint(window,&ps); return 0;
     }
     case WM_ERASEBKGND: return 1;
-    case WM_NCHITTEST: return HTCAPTION;
     case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
+    case WM_LBUTTONDOWN:
+        if (GetCursorPos(&app.drag_start) && GetWindowRect(window,&app.drag_window_start)) {
+            app.dragging=true; app.drag_refresh_pending=false;
+            SetCapture(window);
+        }
+        return 0;
+    case WM_MOUSEMOVE:
+        if (app.dragging) {
+            POINT cursor;
+            if (GetCursorPos(&cursor)) {
+                int x=app.drag_window_start.left+cursor.x-app.drag_start.x;
+                int y=app.drag_window_start.top+cursor.y-app.drag_start.y;
+                SetWindowPos(window,NULL,x,y,0,0,SWP_NOSIZE|SWP_NOACTIVATE|SWP_NOZORDER);
+            }
+            return 0;
+        }
+        return DefWindowProcW(window,msg,w,l);
+    case WM_LBUTTONUP:
+    case WM_CAPTURECHANGED:
+        finish_drag_move(window);
+        return 0;
     case WM_NCRBUTTONUP: case WM_CONTEXTMENU: {
-        POINT point; GetCursorPos(&point);
-        HMENU menu=CreatePopupMenu();
-        AppendMenuW(menu,MF_STRING,ID_ABOUT,L"使用说明");
-        AppendMenuW(menu,MF_SEPARATOR,0,NULL);
-        AppendMenuW(menu,MF_STRING,ID_EXIT,L"退出");
-        SetForegroundWindow(window);
-        UINT chosen=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,point.x,point.y,0,window,NULL);
-        DestroyMenu(menu);
-        if (chosen==ID_EXIT) PostMessageW(window,WM_CLOSE,0,0);
-        else if (chosen==ID_ABOUT) MessageBoxW(window,
-            L"显示：已用 / 总量 GiB · 百分比\n拖动窗口移动；右键菜单退出。\n\nWSL 脚本每 5 秒发布快照，15 秒未更新即过期。\n关闭窗口后采集脚本自动退出。\n再次启动采集请从已运行的 WSL 执行 scripts/start.sh。\n\n预览版：未注册服务或开机启动。",L"内存监控悬浮窗",MB_OK);
+        POINT point;
+        if (msg==WM_CONTEXTMENU && (int)(short)LOWORD(l)!=-1 && (int)(short)HIWORD(l)!=-1) {
+            point.x=GET_X_LPARAM(l); point.y=GET_Y_LPARAM(l);
+        } else GetCursorPos(&point);
+        show_context_menu(window,point);
         return 0;
     }
-    case WM_EXITSIZEMOVE: keep_visible(window); save_position(window); return 0;
+    case WM_COMMAND:
+        if (LOWORD(w)==ID_EXIT || LOWORD(w)==ID_ABOUT || LOWORD(w)==ID_THEME_DARK ||
+            ui_scale_from_command(LOWORD(w))!=0) {
+            handle_menu_command(window,LOWORD(w)); return 0;
+        }
+        return DefWindowProcW(window,msg,w,l);
+    case WM_EXITSIZEMOVE: finish_drag_move(window); return 0;
     case WM_DISPLAYCHANGE: keep_visible(window); return 0;
     case WM_DPICHANGED: {
         app.dpi=HIWORD(w); update_font(); update_icons(); RECT *r=(RECT*)l;
-        SetWindowPos(window,HWND_TOPMOST,r->left,r->top,scale(410),scale(68),SWP_NOACTIVATE);
-        keep_visible(window); InvalidateRect(window,NULL,FALSE); return 0;
+        int width,height; window_dimensions(&width,&height);
+        SetWindowPos(window,HWND_TOPMOST,r->left,r->top,width,height,SWP_NOACTIVATE);
+        keep_visible(window); save_position(window); InvalidateRect(window,NULL,FALSE); return 0;
     }
+    case WM_MOUSEWHEEL:
+        adjust_ui_scale_from_wheel(window,GET_WHEEL_DELTA_WPARAM(w)); return 0;
     case WM_POWERBROADCAST:
         if (w==PBT_APMRESUMEAUTOMATIC || w==PBT_APMRESUMESUSPEND || w==PBT_APMSUSPEND) {
             InterlockedIncrement(&app.generation);
@@ -409,6 +667,9 @@ static bool configure(int count, wchar_t **args) {
     app.mutex=CreateMutexW(NULL,TRUE,name);
     if (!app.mutex) return false;
     if (GetLastError()==ERROR_ALREADY_EXISTS) { app.duplicate=true; return false; }
+    app.ui_scale=normalize_ui_scale(GetPrivateProfileIntW(L"window",L"ui_scale_percent",100,app.config));
+    app.dark_theme=GetPrivateProfileIntW(L"window",L"dark_theme",0,app.config)!=0;
+    app.number_width=2;
     if (!*app.distro) GetPrivateProfileStringW(L"collector",L"distribution",L"",app.distro,256,app.config);
     else WritePrivateProfileStringW(L"collector",L"distribution",app.distro,app.config);
     LARGE_INTEGER counter; QueryPerformanceCounter(&counter);
@@ -430,21 +691,23 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE previous,LPWSTR command,int sho
     app.stop=CreateEventW(NULL,TRUE,FALSE,NULL);
     if (!app.stop) return 1;
     app.instance=instance; app.dpi=GetDpiForSystem(); update_font();
-    if (!update_icons()) {
-        MessageBoxW(NULL,L"无法加载内嵌的 Windows 和 Ubuntu 图标。",L"Memory Monitor",MB_ICONERROR);
+    if (!update_theme_colors() || !update_icons()) {
+        MessageBoxW(NULL,L"无法加载悬浮窗主题资源。",L"Memory Monitor",MB_ICONERROR);
         return 1;
     }
     WNDCLASSW wc={0}; wc.lpfnWndProc=window_proc; wc.hInstance=instance;
     wc.hCursor=LoadCursorW(NULL,IDC_ARROW); wc.lpszClassName=L"MemoryMonitorWindow";
     if (!RegisterClassW(&wc)) return 1;
     RECT work; SystemParametersInfoW(SPI_GETWORKAREA,0,&work,0);
-    int x=(int)GetPrivateProfileIntW(L"window",L"x",work.right-scale(430),app.config);
+    int width,height; window_dimensions(&width,&height);
+    int x=(int)GetPrivateProfileIntW(L"window",L"x",work.right-width-scale(20),app.config);
     int y=(int)GetPrivateProfileIntW(L"window",L"y",work.top+scale(30),app.config);
     HWND window=CreateWindowExW(WS_EX_TOPMOST|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,wc.lpszClassName,L"Memory Monitor",
-                                WS_POPUP|WS_BORDER,x,y,scale(410),scale(68),NULL,NULL,instance,NULL);
+                                WS_POPUP|WS_BORDER,x,y,width,height,NULL,NULL,instance,NULL);
     if (!window) return 1;
     app.dpi=GetDpiForWindow(window); update_font(); update_icons();
-    SetWindowPos(window,HWND_TOPMOST,0,0,scale(410),scale(68),SWP_NOMOVE|SWP_NOACTIVATE);
+    RECT initial; GetWindowRect(window,&initial); window_dimensions(&width,&height);
+    SetWindowPos(window,HWND_TOPMOST,initial.left,initial.top,width,height,SWP_NOACTIVATE);
     keep_visible(window); refresh_text();
     ShowWindow(window,SW_SHOWNOACTIVATE); UpdateWindow(window); SetTimer(window,1,1000,NULL);
     app.threads[0]=CreateThread(NULL,0,windows_worker,NULL,0,NULL);
@@ -464,6 +727,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE previous,LPWSTR command,int sho
     CloseHandle(app.stop); ReleaseMutex(app.mutex); CloseHandle(app.mutex);
     if (app.font) DeleteObject(app.font);
     for (size_t i=0;i<ARRAY_COUNT(app.icons);++i) if (app.icons[i]) DestroyIcon(app.icons[i]);
+    if (app.background_brush) DeleteObject(app.background_brush);
     DeleteCriticalSection(&app.lock);
     return 0;
 }

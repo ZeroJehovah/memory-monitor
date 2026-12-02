@@ -1,6 +1,6 @@
 # Memory Monitor / 内存监控悬浮窗
 
-Windows 原生内存监控悬浮窗，以 Windows 徽标和 Ubuntu 徽标标识两行数据，分别显示 Windows 与 WSL 2 内部的「已用 / 总量 GiB · 百分比」。静态单色图标嵌入 EXE；C17 + Win32 + GDI，不引入额外的运行时 UI 或图像库，轻量优先。
+Windows 原生内存监控悬浮窗，以 Windows 徽标和 Ubuntu 徽标标识两行数据，分别显示 Windows 与 WSL 2 内部的「已用 / 总量 G · 百分比」，均保留一位小数。静态单色图标嵌入 EXE；C17 + Win32 + GDI，不引入额外的运行时 UI 或图像库，轻量优先。
 
 **当前状态：0.1.0 预览版。Windows x64 程序与 WSL Bash 采集脚本已实现。** 实机验证及未完成项见下文；版本唯一来源为 [VERSION](VERSION)。
 
@@ -15,7 +15,7 @@ Windows 原生内存监控悬浮窗，以 Windows 徽标和 Ubuntu 徽标标识�
 
 3. 窗口出现后约 5–7 秒显示 WSL 的新样本。拖动可移动，右键菜单可退出；位置自动保存。
 
-窗口中 Windows 徽标对应第一行，Ubuntu 徽标对应第二行 WSL/Linux 指标；图标不依赖 WSL 内发行版名称。素材来源和 MIT 许可见 [`assets/icons/README.md`](assets/icons/README.md)。
+窗口中 Windows 徽标对应第一行，Ubuntu 徽标对应第二行 WSL/Linux 指标；图标不依赖 WSL 内发行版名称。每行数值为「已用 G / 总量 G · 百分比」，一位小数，整数部分至少两位并按两行共同对齐。右键菜单可切换亮色/暗色主题和小、标准、大三个尺寸档，滚轮也可调尺寸；设置保存在 `data/window.ini`。拖动时暂停界面数据刷新，松开后显示最新值。素材来源和 MIT 许可见 [`assets/icons/README.md`](assets/icons/README.md)。
 
 `start.sh` 从当前 WSL 启动 Windows 程序和一个后台采集脚本，不执行启动、停止或重启发行版的命令。没有服务、计划任务或开机启动配置。脚本停止时不会关闭用户 WSL 会话。
 
@@ -52,14 +52,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\measure.ps1 -Process
 ## 配置、升级与卸载
 
 - 默认数据目录为 EXE 同目录的 `data/`。可传 `--data-dir "D:\path\data" --distro "distribution-name"`；`start.sh` 自动传入当前发行版名称并保存到本地 `window.ini`。
-- `data/` 包含快照、租约、锁文件、窗口位置和脚本错误输出，不提交或上传。仅选择一个 WSL 2 发行版作为发布入口；同目录的重复窗口或脚本会被拒绝。
+- `data/` 包含快照、租约、锁文件、窗口位置、主题/尺寸设置和脚本错误输出，不提交或上传。仅选择一个 WSL 2 发行版作为发布入口；同目录的重复窗口或脚本会被拒绝。
 - 升级时先通过右键退出，等待脚本结束，然后替换 EXE、`scripts/`、`wsl/`，保留 `data/window.ini`。重新从 WSL 启动即可。
 - 卸载时退出并等待采集脚本结束，删除整个应用目录即可；没有系统服务或自启动项需要移除。
 - 显示等待或过期时，检查 `data/collector.log`、目录写权限及脚本是否运行；不能据文件过期断言 WSL 已停止。程序在启动和异常时低频只读枚举 WSL，区分可确认的未安装、未运行及 WSL 1 状态，无法确认时保留等待/过期信息。
 
 ## 验证范围
 
-已在 Windows 11 x64 实机运行真实采集，并检查合成快照的计算、过期、格式错误、恢复、单实例、退出租约清理，以及模拟恢复消息、显示变化消息和 150% DPI 消息。本轮确认嵌入式 Windows / Ubuntu 图标在窗口中正常显示且无裁切，DPI 模拟和退出检查通过。Linux 核心测试启用 AddressSanitizer / UndefinedBehaviorSanitizer；脚本测试覆盖字段、单位、溢出、重复写入及租约失效。
+已在 Windows 11 x64 实机运行真实采集，并检查合成快照的计算、过期、格式错误、恢复、单实例、退出租约清理，以及模拟恢复消息、显示变化消息和 150% DPI 消息。本轮 Windows 冒烟检查还验证一位小数与 `G` 单位、百分比增至三位时两行数值列共同扩展、亮暗背景及设置持久化、三个尺寸档、滚轮改尺寸、拖动捕获与延后刷新；当前部署窗口截图确认两行完整显示。Linux 核心测试启用 AddressSanitizer / UndefinedBehaviorSanitizer；脚本测试覆盖字段、单位、溢出、重复写入及租约失效。
 
 真实系统休眠、多显示器热拔插、WSL 自然空闲退出影响及完整 30 分钟整体资源预算验收仍待验证。后台脚本与跨系统 I/O 可能影响 WSL 存活，预览版不宣称已经满足这项约束；不会主动启停发行版来制造测试条件。
 
