@@ -40,6 +40,7 @@ class TaskbarPanel {
     StackPanel readouts_{nullptr};
     bool layoutDirty_{true};
     double rasterScale_{};
+    static constexpr double maxPanelWidth_=135.0;
     SolidColorBrush highBrush_{nullptr};
     bool high_[2]{};
     MenuFlyout menu_{nullptr};
@@ -102,8 +103,15 @@ class TaskbarPanel {
             }
             digit.Text(L"0");
             readouts_.Measure({1000,1000});
-            if (readouts_.DesiredSize().Width<=panel_.Width() &&
-                readouts_.DesiredSize().Height<=panel_.MaxHeight()) break;
+            // Use only the width the content needs plus one digit-width outer
+            // inset. This keeps both edges even when wide readings shrink text.
+            const double panelWidth=readouts_.DesiredSize().Width+advance;
+            if (panelWidth<=maxPanelWidth_ &&
+                readouts_.DesiredSize().Height<=panel_.MaxHeight()) {
+                panel_.Width(panelWidth);
+                break;
+            }
+            panel_.Width(maxPanelWidth_);
         }
         layoutDirty_=false;
         rasterScale_=scale;
@@ -115,7 +123,7 @@ public:
 
     explicit TaskbarPanel(std::function<void(PanelAction)> onAction) {
         auto markup=LR"XAML(<Grid xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-            xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Width="150" MaxHeight="38"
+            xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Width="135" MaxHeight="38"
             Background="Transparent" Visibility="Collapsed" VerticalAlignment="Center" UseLayoutRounding="True">
               <StackPanel x:Name="Rows" HorizontalAlignment="Right"/>
             </Grid>)XAML";

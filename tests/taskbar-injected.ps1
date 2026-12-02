@@ -147,23 +147,47 @@ function Assert-ReadoutLayout([string]$Label,[switch]$Placeholder) {
     if ($anchors['Percent'].Left-$anchors['Total'].Right -lt 1) {
         throw "$Label is missing the space between G and the percentage"
     }
-    if ($CaptureDirectory) {
-        [void][IO.Directory]::CreateDirectory($CaptureDirectory)
-        $wr=New-Object TaskbarInjectedNative+Rect
-        [void][TaskbarInjectedNative]::GetWindowRect($taskbar,[ref]$wr)
-        $bitmap=[Drawing.Bitmap]::new($wr.Right-$wr.Left,$wr.Bottom-$wr.Top)
-        $graphics=[Drawing.Graphics]::FromImage($bitmap)
+    $wr=New-Object TaskbarInjectedNative+Rect
+    [void][TaskbarInjectedNative]::GetWindowRect($taskbar,[ref]$wr)
+    $bitmap=[Drawing.Bitmap]::new($wr.Right-$wr.Left,$wr.Bottom-$wr.Top)
+    $graphics=[Drawing.Graphics]::FromImage($bitmap)
+    try {
+        $dc=$graphics.GetHdc()
         try {
-            $dc=$graphics.GetHdc()
-            try {
-                if (-not [TaskbarInjectedNative]::PrintWindow($taskbar,$dc,2)) { throw 'Taskbar capture failed' }
-            } finally { $graphics.ReleaseHdc($dc) }
-            $crop=$bitmap.Clone([Drawing.Rectangle]::new([int]($bounds.Left-$wr.Left),0,
-                [int]$bounds.Width,$bitmap.Height),$bitmap.PixelFormat)
-            try { $crop.Save((Join-Path $CaptureDirectory "$Label.png"),[Drawing.Imaging.ImageFormat]::Png) }
-            finally { $crop.Dispose() }
-        } finally { $graphics.Dispose(); $bitmap.Dispose() }
-    }
+            if (-not [TaskbarInjectedNative]::PrintWindow($taskbar,$dc,2)) { throw 'Taskbar capture failed' }
+        } finally { $graphics.ReleaseHdc($dc) }
+        $crop=$bitmap.Clone([Drawing.Rectangle]::new([int]($bounds.Left-$wr.Left),0,
+            [int]$bounds.Width,$bitmap.Height),$bitmap.PixelFormat)
+        try {
+            if (-not $Placeholder) {
+                $inkColumns=New-Object 'System.Collections.Generic.List[int]'
+                for ($x=0;$x -lt $crop.Width;$x++) {
+                    $ink=$false
+                    for ($y=0;$y -lt $crop.Height;$y++) {
+                        $pixel=$crop.GetPixel($x,$y)
+                        if ([Math]::Max($pixel.R,[Math]::Max($pixel.G,$pixel.B)) -ge 192) {
+                            $ink=$true
+                            break
+                        }
+                    }
+                    if ($ink) { $inkColumns.Add($x) }
+                }
+                if ($inkColumns.Count -eq 0) { throw "$Label screenshot contains no visible readout pixels" }
+                $leftInset=$inkColumns[0]
+                $rightInset=$crop.Width-1-$inkColumns[$inkColumns.Count-1]
+                $percentText=(Find-PanelChild (Find-PanelChild $panel 'WslRow') 'Percent').Current.Name.Trim()
+                $digitWidth=$anchors['Percent'].Width/$percentText.Length
+                if ([Math]::Abs($leftInset-$rightInset) -gt 1 -or
+                    [Math]::Abs($leftInset-$digitWidth) -gt 2) {
+                    throw "$Label expected one digit of matching outer inset, saw left=$leftInset right=$rightInset digit=$digitWidth"
+                }
+            }
+            if ($CaptureDirectory) {
+                [void][IO.Directory]::CreateDirectory($CaptureDirectory)
+                $crop.Save((Join-Path $CaptureDirectory "$Label.png"),[Drawing.Imaging.ImageFormat]::Png)
+            }
+        } finally { $crop.Dispose() }
+    } finally { $graphics.Dispose(); $bitmap.Dispose() }
     return $anchors
 }
 
@@ -182,10 +206,10 @@ try {
 
     $rect=$panel.Current.BoundingRectangle
     $rasterScale=[TaskbarInjectedNative]::GetDpiForWindow($taskbar)/96.0
-    if ([Math]::Abs($rect.Width-150*$rasterScale) -gt 1 -or $rect.Height -le 0) {
+    if ($rect.Width -gt 135*$rasterScale+1 -or $rect.Width -le 0 -or $rect.Height -le 0) {
         throw "Unexpected panel bounds: $($rect.Width)x$($rect.Height)"
     }
-    $passed.Add('SystemTrayFrameGrid contains a 150-DIP XAML panel at the taskbar DPI')
+    $passed.Add('SystemTrayFrameGrid contains a readout-fitted XAML panel no wider than 135 DIP')
 
     Sample 2
     $win=Wait-For {
