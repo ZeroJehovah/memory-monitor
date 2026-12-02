@@ -1,6 +1,7 @@
 param([Parameter(Mandatory=$true)][string]$Exe, [string]$ResultPath)
 $ErrorActionPreference='Stop'
 [Console]::OutputEncoding=[Text.Encoding]::UTF8
+Add-Type -AssemblyName System.Drawing
 Add-Type @'
 using System;
 using System.Runtime.InteropServices;
@@ -8,11 +9,12 @@ public class MonitorTestNative {
  [StructLayout(LayoutKind.Sequential)] public struct Rect { public int Left,Top,Right,Bottom; }
  [StructLayout(LayoutKind.Sequential)] public struct Point { public int X,Y; }
  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h,out Rect r);
+ [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h,out Rect r);
+ [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h,IntPtr dc,uint flags);
+ [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
+ [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
  [DllImport("user32.dll")] public static extern bool GetCursorPos(out Point p);
  [DllImport("user32.dll")] public static extern bool SetCursorPos(int x,int y);
- [DllImport("user32.dll")] public static extern IntPtr GetDC(IntPtr h);
- [DllImport("user32.dll")] public static extern int ReleaseDC(IntPtr h,IntPtr dc);
- [DllImport("gdi32.dll")] public static extern uint GetPixel(IntPtr dc,int x,int y);
  [DllImport("user32.dll")] public static extern bool UpdateWindow(IntPtr h);
  [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr h,uint m,IntPtr w,IntPtr l);
  [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h,uint m,IntPtr w,IntPtr l);
@@ -21,6 +23,7 @@ public class MonitorTestNative {
  [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)] public static extern bool MoveFileEx(string from,string to,uint flags);
 }
 '@
+[void][MonitorTestNative]::SetThreadDpiAwarenessContext([IntPtr](-4))
 $directory=Join-Path ([IO.Path]::GetTempPath()) ('memory-monitor-test-'+[Guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($directory)
 $viewer=$null
@@ -31,10 +34,57 @@ function Panel-Rect {
  [void][MonitorTestNative]::GetWindowRect($viewer.MainWindowHandle,[ref]$rect)
  return $rect
 }
-function Panel-Background {
- $dc=[MonitorTestNative]::GetDC($viewer.MainWindowHandle)
- try { return [MonitorTestNative]::GetPixel($dc,4,4) }
- finally { [void][MonitorTestNative]::ReleaseDC($viewer.MainWindowHandle,$dc) }
+function Assert-PanelPixelLayout([string]$Label,[int]$SizePercent=100,[switch]$StatusRow,[switch]$Dark) {
+ $window=$viewer.MainWindowHandle
+ $client=New-Object MonitorTestNative+Rect
+ [void][MonitorTestNative]::GetClientRect($window,[ref]$client)
+ $width=$client.Right; $height=$client.Bottom
+ $dpi=[MonitorTestNative]::GetDpiForWindow($window)
+ $scale=$dpi/96.0*$SizePercent/100
+ $textStart=[int][Math]::Round(22*$scale)
+ $bitmap=New-Object Drawing.Bitmap($width,$height)
+ $graphics=[Drawing.Graphics]::FromImage($bitmap)
+ try {
+  $dc=$graphics.GetHdc()
+  try {
+   if (-not [MonitorTestNative]::PrintWindow($window,$dc,1)) { throw 'Window capture failed' }
+  } finally { $graphics.ReleaseHdc($dc) }
+
+  $background=$bitmap.GetPixel(0,0).ToArgb()
+  $expected=if ($Dark) { [Drawing.Color]::FromArgb(32,33,36) } else { [Drawing.Color]::White }
+  if ($background -ne $expected.ToArgb()) { throw "$Label background color did not match the theme" }
+  $rows=@()
+  for ($row=0;$row -lt 2;$row++) {
+   $start=[int][Math]::Floor($height*$row/2); $end=[int][Math]::Floor($height*($row+1)/2)
+   $iconTop=$height; $iconBottom=-1; $textTop=$height; $textBottom=-1; $textRight=-1
+   for ($y=$start;$y -lt $end;$y++) {
+    for ($x=0;$x -lt $width;$x++) {
+     if ($bitmap.GetPixel($x,$y).ToArgb() -eq $background) { continue }
+     if ($x -lt $textStart) {
+      $iconTop=[Math]::Min($iconTop,$y); $iconBottom=$y
+     } else {
+      $textTop=[Math]::Min($textTop,$y); $textBottom=$y; $textRight=[Math]::Max($textRight,$x)
+     }
+    }
+   }
+   if ($textRight -lt 0 -or $iconTop -ne $textTop -or $iconBottom -ne $textBottom) {
+    throw "$Label row $row has icon y=$iconTop..$iconBottom and text y=$textTop..$textBottom"
+   }
+   # The slash descends below all numeric glyphs. Its bottom pixels locate the first column separator.
+   $slash=-1
+   for ($x=$textStart;$x -le $textRight;$x++) {
+    if ($bitmap.GetPixel($x,$textBottom).ToArgb() -ne $background) { $slash=$x; break }
+   }
+   $rows+=@{Right=$textRight; Slash=$slash}
+  }
+  if (-not $StatusRow -and ($rows[0].Right -ne $rows[1].Right -or $rows[0].Slash -ne $rows[1].Slash)) {
+   throw "$Label has misaligned numeric columns"
+  }
+  $margin=$width-1-[Math]::Max($rows[0].Right,$rows[1].Right)
+  if ($margin -lt 1 -or $margin -gt [Math]::Ceiling(4*$scale)) {
+   throw "$Label has $margin unused pixels at the right edge"
+  }
+ } finally { $graphics.Dispose(); $bitmap.Dispose() }
 }
 function Wait-For([scriptblock]$Condition,[int]$Seconds=10) {
  $deadline=[DateTime]::UtcNow.AddSeconds($Seconds)
@@ -58,22 +108,26 @@ try {
  Sample 2
  Wait-For { (Title) -match 'WSL: +2\.0 / +8\.0 G  +25\.0%' }
  $passed.Add('freshness baseline and formula')
+ Assert-PanelPixelLayout 'Light theme'
+ $passed.Add('pixel-exact icon/text ink bounds and content-fit width (light)')
  [void][MonitorTestNative]::SendMessage($viewer.MainWindowHandle,0x111,[IntPtr]102,[IntPtr]::Zero)
  [void][MonitorTestNative]::UpdateWindow($viewer.MainWindowHandle)
- if ((Panel-Background)-ne 0x242120) { throw 'Dark theme background was not applied' }
  if ((Get-Content (Join-Path $directory 'window.ini') -Raw) -notmatch 'dark_theme=1') { throw 'Dark theme was not persisted' }
+ Assert-PanelPixelLayout 'Dark theme' -Dark
  [void][MonitorTestNative]::SendMessage($viewer.MainWindowHandle,0x111,[IntPtr]102,[IntPtr]::Zero)
  [void][MonitorTestNative]::UpdateWindow($viewer.MainWindowHandle)
- if ((Panel-Background)-ne 0xFFFFFF) { throw 'Light theme background was not restored' }
+ Assert-PanelPixelLayout 'Restored light theme'
  $passed.Add('light/dark theme rendering and persistence')
  $normalSize=Panel-Rect
  [void][MonitorTestNative]::SendMessage($viewer.MainWindowHandle,0x111,[IntPtr]105,[IntPtr]::Zero)
  $largeSize=Panel-Rect
+ Assert-PanelPixelLayout 'Large size' 120
  if (($largeSize.Right-$largeSize.Left)-le ($normalSize.Right-$normalSize.Left) -or
      ($largeSize.Bottom-$largeSize.Top)-le ($normalSize.Bottom-$normalSize.Top)) { throw 'Large size did not enlarge the panel' }
  if ((Get-Content (Join-Path $directory 'window.ini') -Raw) -notmatch 'ui_scale_percent=120') { throw 'Large size was not persisted' }
  [void][MonitorTestNative]::SendMessage($viewer.MainWindowHandle,0x111,[IntPtr]103,[IntPtr]::Zero)
  $smallSize=Panel-Rect
+ Assert-PanelPixelLayout 'Small size' 80
  if (($smallSize.Right-$smallSize.Left)-ge ($normalSize.Right-$normalSize.Left) -or
      ($smallSize.Bottom-$smallSize.Top)-ge ($normalSize.Bottom-$normalSize.Top)) { throw 'Small size did not shrink the panel' }
  [void][MonitorTestNative]::SendMessage($viewer.MainWindowHandle,0x111,[IntPtr]104,[IntPtr]::Zero)
@@ -114,6 +168,7 @@ try {
  $passed.Add('recovery after stale data')
  [IO.File]::WriteAllText((Join-Path $directory 'wsl.snapshot'),"format=1`n",(New-Object Text.UTF8Encoding($false)))
  Wait-For { (Title) -match ([char]0x683c+[string][char]0x5f0f) }
+ Assert-PanelPixelLayout 'Error status' -StatusRow
  Sample 4
  Wait-For { (Title) -match 'WSL: +2\.0 / +8\.0 G' }
  $passed.Add('malformed snapshot and recovery')
@@ -126,15 +181,15 @@ try {
  $beforePercentGrowth=Panel-Rect
  $text="format=1`nsession=synthetic`nsequence=6`nsampled_at=100`ntotal_bytes=8589934592`navailable_bytes=0`nwsl_version=2`n"
  [IO.File]::WriteAllText((Join-Path $directory 'wsl.snapshot'),$text,(New-Object Text.UTF8Encoding($false)))
- Wait-For { (Title) -match 'WSL:   8\.0 /   8\.0 G  100\.0%' }
+ Wait-For { (Title) -match 'WSL: +8\.0 / +8\.0 G  +100\.0%' }
  $afterPercentGrowth=Panel-Rect
- if ((Title) -notmatch 'Windows:  +[0-9]') {
-  throw 'The Windows used-memory field did not expand to share the wider numeric columns'
+ $growth=($afterPercentGrowth.Right-$afterPercentGrowth.Left)-($beforePercentGrowth.Right-$beforePercentGrowth.Left)
+ $dpi=[MonitorTestNative]::GetDpiForWindow($viewer.MainWindowHandle)
+ if ($growth -le 0 -or $growth -gt [Math]::Ceiling(15*$dpi/96.0)) {
+  throw "Three-digit percentage should grow only one column, observed $growth extra pixels"
  }
- if (($afterPercentGrowth.Right-$afterPercentGrowth.Left)-lt ($beforePercentGrowth.Right-$beforePercentGrowth.Left)) {
-  throw 'The panel became narrower after its shared numeric columns expanded'
- }
- $passed.Add('numeric columns grow together for three-digit percentages')
+ Assert-PanelPixelLayout 'Three-digit percentage'
+ $passed.Add('only the percentage column grows at 100 percent')
  $beforeCapacityGrowth=Panel-Rect
  $text="format=1`nsession=synthetic`nsequence=7`nsampled_at=100`ntotal_bytes=8589934592000`navailable_bytes=6442450944000`nwsl_version=2`n"
  [IO.File]::WriteAllText((Join-Path $directory 'wsl.snapshot'),$text,(New-Object Text.UTF8Encoding($false)))
@@ -143,7 +198,14 @@ try {
  if (($afterCapacityGrowth.Right-$afterCapacityGrowth.Left)-le ($beforeCapacityGrowth.Right-$beforeCapacityGrowth.Left)) {
   throw 'Wider memory numbers did not expand the panel'
  }
- $passed.Add('window expands to fit wider memory values')
+ Assert-PanelPixelLayout 'Wide capacity'
+ Sample 8
+ Wait-For { (Title) -match 'WSL: +2\.0 / +8\.0 G' }
+ $restored=Panel-Rect
+ if (($restored.Right-$restored.Left) -ne ($beforePercentGrowth.Right-$beforePercentGrowth.Left)) {
+  throw 'The panel did not return to its original width after the large sample'
+ }
+ $passed.Add('window expands and shrinks to fit wider memory values')
  [void][MonitorTestNative]::SetWindowPos($viewer.MainWindowHandle,[IntPtr]::Zero,-30000,-30000,0,0,0x15)
  [void][MonitorTestNative]::SendMessage($viewer.MainWindowHandle,0x7e,[IntPtr]::Zero,[IntPtr]::Zero)
  if ([MonitorTestNative]::MonitorFromWindow($viewer.MainWindowHandle,0)-eq [IntPtr]::Zero) { throw 'Window stayed outside monitors' }
@@ -158,7 +220,8 @@ try {
   [void][MonitorTestNative]::GetWindowRect($viewer.MainWindowHandle,[ref]$rect)
   if (($rect.Right-$rect.Left)-le $beforeDpiWidth -or ($rect.Bottom-$rect.Top)-le $beforeDpiHeight) { throw 'DPI resizing failed' }
  } finally { [Runtime.InteropServices.Marshal]::FreeHGlobal($ptr) }
- $passed.Add('simulated 150 percent DPI resize')
+ Assert-PanelPixelLayout 'Simulated 144 DPI' ([int](14400/$dpi))
+ $passed.Add('simulated 150 percent DPI resize and pixel alignment')
  [void][MonitorTestNative]::PostMessage($viewer.MainWindowHandle,0x10,[IntPtr]::Zero,[IntPtr]::Zero)
  if (-not $viewer.WaitForExit(8000) -or $viewer.ExitCode-ne 0) { throw 'Viewer did not exit cleanly' }
  if (Test-Path (Join-Path $directory 'viewer.lease')) { throw 'Lease left behind after exit' }

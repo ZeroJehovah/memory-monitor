@@ -4,6 +4,7 @@
 #include <objbase.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 #include <wchar.h>
 #include "metrics.h"
 #include "resource.h"
@@ -19,6 +20,16 @@
 #define PATH_CAP 1024
 #define ARRAY_COUNT(a) (sizeof(a)/sizeof((a)[0]))
 enum discovery { DISC_UNKNOWN, DISC_RUNNING, DISC_STOPPED, DISC_ABSENT, DISC_WSL1, DISC_NO_SELECTION };
+enum { FIELD_COUNT=3, VALUE_CAP=24 };
+typedef struct {
+    wchar_t values[FIELD_COUNT][VALUE_CAP]; /* Used, total, percent; each has one decimal. */
+    wchar_t status[128];                    /* Nonempty for an unavailable sample. */
+} panel_row;
+typedef struct {
+    int row_height, digit_width, point_width, field_width[FIELD_COUNT], suffix_width[FIELD_COUNT];
+    int text_x, first_y, row_step, client_width, client_height;
+} panel_layout;
+static const wchar_t *const suffixes[FIELD_COUNT]={L" / ",L" G  ",L"%"};
 typedef struct {
     CRITICAL_SECTION lock;
     HWND window;
@@ -32,7 +43,7 @@ typedef struct {
     LONG generation;
     bool duplicate;
     bool dark_theme, dragging, drag_refresh_pending;
-    int ui_scale, number_width, wheel_delta;
+    int ui_scale, wheel_delta;
     POINT drag_start;
     RECT drag_window_start;
     wchar_t data_dir[PATH_CAP], snapshot[PATH_CAP], lease[PATH_CAP], lease_tmp[PATH_CAP];
@@ -44,7 +55,7 @@ typedef struct {
     COLORREF text_color;
     HFONT font;
     UINT dpi;
-    wchar_t lines[2][256];
+    panel_row rows[2];
     DWORD startup;
 } app_state;
 static app_state app;
@@ -291,87 +302,142 @@ static bool update_theme_colors(void) {
     app.text_color=app.dark_theme?RGB(241,243,244):RGB(32,33,36);
     return true;
 }
-static int memory_field_width(double value) {
-    wchar_t text[64];
-    int length=swprintf(text,ARRAY_COUNT(text),L"%.1f",value);
-    if (length<0) return 2;
-    wchar_t *decimal=wcschr(text,L'.');
-    if (!decimal) decimal=wcschr(text,L',');
-    size_t integer_digits=decimal?(size_t)(decimal-text):wcslen(text);
-    return integer_digits>16?16:(int)integer_digits;
+static void set_metrics(panel_row *row,mm_memory m) {
+    swprintf(row->values[0],VALUE_CAP,L"%.1f",(double)(m.total-m.available)/1073741824.0);
+    swprintf(row->values[1],VALUE_CAP,L"%.1f",(double)m.total/1073741824.0);
+    swprintf(row->values[2],VALUE_CAP,L"%.1f",mm_percent(m));
 }
-static void memory_line(wchar_t *out, size_t count, mm_memory m) {
-    int field_width=app.number_width+2;
-    swprintf(out,count,L"%*.*f / %*.*f G  %*.*f%%",
-             field_width,1,(double)(m.total-m.available)/1073741824.0,
-             field_width,1,(double)m.total/1073741824.0,
-             field_width,1,mm_percent(m));
-}
-static void update_number_width(mm_memory win,bool win_ok,const mm_tracker *tracker) {
-    int width=app.number_width;
-    if (win_ok) {
-        double total=(double)win.total/1073741824.0;
-        double used=(double)(win.total-win.available)/1073741824.0;
-        int total_width=memory_field_width(total), used_width=memory_field_width(used);
-        int percent_width=memory_field_width(mm_percent(win));
-        if (total_width>width) width=total_width;
-        if (used_width>width) width=used_width;
-        if (percent_width>width) width=percent_width;
-    }
-    if (tracker->status==MM_OK) {
-        double total=(double)tracker->sample.memory.total/1073741824.0;
-        double used=(double)(tracker->sample.memory.total-tracker->sample.memory.available)/1073741824.0;
-        int total_width=memory_field_width(total), used_width=memory_field_width(used);
-        int percent_width=memory_field_width(mm_percent(tracker->sample.memory));
-        if (total_width>width) width=total_width;
-        if (used_width>width) width=used_width;
-        if (percent_width>width) width=percent_width;
-    }
-    if (width>app.number_width) {
-        app.number_width=width;
-        if (app.window) resize_window_to_layout(app.window);
-    }
+static void describe_row(const panel_row *row,wchar_t *text,size_t count) {
+    if (row->status[0]) swprintf(text,count,L"%ls",row->status);
+    else swprintf(text,count,L"%4ls / %4ls G  %4ls%%",row->values[0],row->values[1],row->values[2]);
 }
 static int text_width(HDC dc,const wchar_t *text) {
     SIZE size={0};
     return GetTextExtentPoint32W(dc,text,(int)wcslen(text),&size)?size.cx:0;
 }
-static void window_dimensions(int *width,int *height) {
-    static const wchar_t *states[]={
-        L"— 采样失败或数据过期",L"— 采集文件写入失败",L"— 快照格式错误",
-        L"— 文件读取失败或超时",L"— WSL 1 不支持",L"— 未安装或未注册",
-        L"— 发行版未运行",L"— 数据过期（99999秒）",L"— 等待采集脚本更新"
-    };
-    HWND measure_window=app.window;
-    HDC dc=GetDC(measure_window);
-    if (!dc) { measure_window=NULL; dc=GetDC(NULL); }
-    if (!dc) { *width=scale(240); *height=scale(54); return; }
-    HGDIOBJ old_font=app.font?SelectObject(dc,app.font):NULL;
-    TEXTMETRICW metrics={0};
-    GetTextMetricsW(dc,&metrics);
-    uint64_t max_integer=0;
-    for (int i=0;i<app.number_width;++i) max_integer=max_integer*10+9;
-    double max_value=(double)max_integer+0.9;
-    wchar_t memory_sample[128];
-    int field_width=app.number_width+2;
-    swprintf(memory_sample,ARRAY_COUNT(memory_sample),L"%*.*f / %*.*f G  %*.*f%%",
-             field_width,1,max_value,field_width,1,max_value,
-             field_width,1,100.0);
-    int content_width=text_width(dc,memory_sample);
-    for (size_t i=0;i<ARRAY_COUNT(states);++i) {
-        int candidate=text_width(dc,states[i]);
-        if (candidate>content_width) content_width=candidate;
+static panel_layout measure_layout(HDC dc) {
+    panel_layout layout={0};
+    TEXTMETRICW metrics={0}; GetTextMetricsW(dc,&metrics);
+    layout.row_height=metrics.tmHeight;
+    layout.first_y=scale(6);
+    layout.row_step=layout.row_height+scale(3);
+    layout.client_height=2*layout.first_y+layout.row_step+layout.row_height;
+    layout.text_x=scale(6)+scale(13)+scale(5);
+    int digit_widths[10];
+    if (GetCharWidth32W(dc,L'0',L'9',digit_widths)) {
+        for (int i=0;i<10;++i)
+            if (digit_widths[i]>layout.digit_width) layout.digit_width=digit_widths[i];
     }
-    if (old_font) SelectObject(dc,old_font);
-    ReleaseDC(measure_window,dc);
-    int icon=scale(15), row_height=metrics.tmHeight>icon?metrics.tmHeight:icon;
-    int padding_x=scale(8), padding_y=scale(6), icon_gap=scale(7), row_gap=scale(3);
-    *width=2*scale(1)+2*padding_x+icon+icon_gap+content_width;
-    *height=2*scale(1)+2*padding_y+2*row_height+row_gap;
+    if (!layout.digit_width) layout.digit_width=text_width(dc,L"0");
+    layout.point_width=text_width(dc,L".");
+    int content_width=0, numeric_width=0;
+    bool show_numbers=false;
+    for (int field=0;field<FIELD_COUNT;++field) {
+        int chars=4; /* Two integer digits, decimal point and one fractional digit. */
+        for (int i=0;i<2;++i) {
+            if (app.rows[i].status[0]) continue;
+            show_numbers=true;
+            int length=(int)wcslen(app.rows[i].values[field]);
+            if (length>chars) chars=length;
+        }
+        layout.field_width[field]=(chars-1)*layout.digit_width+layout.point_width;
+        layout.suffix_width[field]=text_width(dc,suffixes[field]);
+        numeric_width+=layout.field_width[field]+layout.suffix_width[field];
+    }
+    if (show_numbers) content_width=numeric_width;
+    for (int i=0;i<2;++i) {
+        int status_width=text_width(dc,app.rows[i].status);
+        if (status_width>content_width) content_width=status_width;
+    }
+    layout.client_width=layout.text_x+content_width+scale(2);
+    return layout;
+}
+static void draw_row_text(HDC dc,const panel_row *row,const panel_layout *layout,int y) {
+    int x=layout->text_x;
+    if (row->status[0]) {
+        RECT rect={x,y,layout->client_width,y+layout->row_height};
+        DrawTextW(dc,row->status,-1,&rect,DT_LEFT|DT_SINGLELINE|DT_NOPREFIX);
+        return;
+    }
+    for (int field=0;field<FIELD_COUNT;++field) {
+        const wchar_t *value=row->values[field];
+        int length=(int)wcslen(value), advances[VALUE_CAP];
+        int width=0;
+        for (int i=0;i<length;++i) {
+            advances[i]=value[i]==L'.'?layout->point_width:layout->digit_width;
+            width+=advances[i];
+        }
+        x+=layout->field_width[field];
+        ExtTextOutW(dc,x-width,y,0,NULL,value,length,advances);
+        TextOutW(dc,x,y,suffixes[field],(int)wcslen(suffixes[field]));
+        x+=layout->suffix_width[field];
+    }
+}
+static void window_dimensions(int *width,int *height) {
+    HWND window=app.window;
+    HDC dc=GetDC(window);
+    if (!dc) { *width=scale(180); *height=scale(54); return; }
+    HGDIOBJ old_font=SelectObject(dc,app.font);
+    panel_layout layout=measure_layout(dc);
+    SelectObject(dc,old_font);
+    ReleaseDC(window,dc);
+    RECT rect={0,0,layout.client_width,layout.client_height};
+    AdjustWindowRectExForDpi(&rect,WS_POPUP|WS_BORDER,FALSE,WS_EX_TOOLWINDOW,app.dpi);
+    *width=rect.right-rect.left;
+    *height=rect.bottom-rect.top;
+}
+static void paint_panel(HDC target,RECT rect) {
+    int width=rect.right,height=rect.bottom;
+    if (width<=0 || height<=0) return;
+    BITMAPINFO info={0};
+    info.bmiHeader.biSize=sizeof(info.bmiHeader);
+    info.bmiHeader.biWidth=width;
+    info.bmiHeader.biHeight=-height;
+    info.bmiHeader.biPlanes=1;
+    info.bmiHeader.biBitCount=32;
+    uint32_t *pixels=NULL;
+    HDC buffer=CreateCompatibleDC(target);
+    HBITMAP bitmap=buffer?CreateDIBSection(target,&info,DIB_RGB_COLORS,(void**)&pixels,NULL,0):NULL;
+    HGDIOBJ old_bitmap=bitmap?SelectObject(buffer,bitmap):NULL;
+    HDC dc=old_bitmap?buffer:target;
+    HGDIOBJ old_font=SelectObject(dc,app.font);
+    panel_layout layout=measure_layout(dc);
+    FillRect(dc,&rect,app.background_brush);
+    SetBkMode(dc,TRANSPARENT);
+    SetTextColor(dc,app.text_color);
+    for (int i=0;i<2;++i)
+        draw_row_text(dc,&app.rows[i],&layout,layout.first_y+i*layout.row_step);
+
+    /* Read the same pixels we will present, after GDI has finished drawing both rows. */
+    if (old_bitmap) GdiFlush();
+    uint32_t background=old_bitmap?(pixels[0]&0xffffff):0;
+    for (int i=0;i<2;++i) {
+        int y0=layout.first_y+i*layout.row_step, y1=y0+layout.row_height;
+        int top=y1, bottom=y0-1;
+        if (old_bitmap) {
+            for (int y=y0;y<y1 && y<height;++y) {
+                for (int x=layout.text_x;x<width;++x) {
+                    if ((pixels[y*width+x]&0xffffff)!=background) {
+                        if (y<top) top=y;
+                        bottom=y;
+                        break;
+                    }
+                }
+            }
+        }
+        int size=bottom-top+1;
+        if (size<=0) { size=scale(13); top=y0+(layout.row_height-size)/2; }
+        DrawIconEx(dc,scale(6),top,app.icons[i],size,size,0,NULL,DI_NORMAL);
+    }
+    if (old_bitmap) BitBlt(target,0,0,width,height,buffer,0,0,SRCCOPY);
+    SelectObject(dc,old_font);
+    if (old_bitmap) SelectObject(buffer,old_bitmap);
+    if (bitmap) DeleteObject(bitmap);
+    if (buffer) DeleteDC(buffer);
 }
 static void refresh_text(void) {
     if (app.dragging) { app.drag_refresh_pending=true; return; }
-    wchar_t lines[2][256];
+    panel_row rows[2]={0};
     EnterCriticalSection(&app.lock);
     mm_memory win=app.windows; bool win_ok=app.windows_ok;
     uint64_t win_at=app.windows_at, file_started=app.file_started;
@@ -383,26 +449,29 @@ static void refresh_text(void) {
         if (app.threads[1]) CancelSynchronousIo(app.threads[1]);
         t.status=MM_READ_ERROR;
     }
-    update_number_width(win,win_ok,&t);
-    if (win_ok && now-win_at<3000) memory_line(lines[0],256,win);
-    else wcscpy(lines[0],L"— 采样失败或数据过期");
-    if (lease_failed) wcscpy(lines[1],L"— 采集文件写入失败");
-    else if (t.status==MM_OK) memory_line(lines[1],256,t.sample.memory);
-    else if (t.status==MM_INVALID) wcscpy(lines[1],L"— 快照格式错误");
-    else if (t.status==MM_READ_ERROR) wcscpy(lines[1],L"— 文件读取失败或超时");
-    else if (t.status==MM_UNSUPPORTED || d==DISC_WSL1) wcscpy(lines[1],L"— WSL 1 不支持");
-    else if (d==DISC_ABSENT) wcscpy(lines[1],L"— 未安装或未注册");
-    else if (d==DISC_STOPPED) wcscpy(lines[1],L"— 发行版未运行");
+    bool win_fresh=win_ok && now-win_at<3000;
+    if (win_fresh) set_metrics(&rows[0],win);
+    else wcscpy(rows[0].status,L"— 采样失败或数据过期");
+    if (lease_failed) wcscpy(rows[1].status,L"— 采集文件写入失败");
+    else if (t.status==MM_OK) set_metrics(&rows[1],t.sample.memory);
+    else if (t.status==MM_INVALID) wcscpy(rows[1].status,L"— 快照格式错误");
+    else if (t.status==MM_READ_ERROR) wcscpy(rows[1].status,L"— 文件读取失败或超时");
+    else if (t.status==MM_UNSUPPORTED || d==DISC_WSL1) wcscpy(rows[1].status,L"— WSL 1 不支持");
+    else if (d==DISC_ABSENT) wcscpy(rows[1].status,L"— 未安装或未注册");
+    else if (d==DISC_STOPPED) wcscpy(rows[1].status,L"— 发行版未运行");
     else if (t.status==MM_STALE) {
         uint64_t seconds=(now-t.observed_at)/1000;
         if (seconds>99999) seconds=99999;
-        swprintf(lines[1],256,L"— 数据过期（%llu秒）",(unsigned long long)seconds);
-    } else wcscpy(lines[1],L"— 等待采集脚本更新");
-    if (wcscmp(lines[0],app.lines[0]) || wcscmp(lines[1],app.lines[1])) {
-        wcscpy(app.lines[0],lines[0]); wcscpy(app.lines[1],lines[1]);
+        swprintf(rows[1].status,ARRAY_COUNT(rows[1].status),L"— 数据过期（%llu秒）",(unsigned long long)seconds);
+    } else wcscpy(rows[1].status,L"— 等待采集脚本更新");
+    if (memcmp(rows,app.rows,sizeof rows)!=0) {
+        memcpy(app.rows,rows,sizeof rows);
+        wchar_t lines[2][256];
+        for (int i=0;i<2;++i) describe_row(&rows[i],lines[i],ARRAY_COUNT(lines[i]));
         wchar_t title[640];
         swprintf(title,640,L"Memory Monitor %hs | Windows: %ls | WSL: %ls",MM_VERSION,lines[0],lines[1]);
         SetWindowTextW(app.window,title);
+        resize_window_to_layout(app.window);
         InvalidateRect(app.window,NULL,FALSE);
     }
 }
@@ -436,6 +505,7 @@ static void resize_window_to_layout(HWND window) {
     int width,height;
     if (!GetWindowRect(window,&rect)) return;
     window_dimensions(&width,&height);
+    if (rect.right-rect.left==width && rect.bottom-rect.top==height) return;
     SetWindowPos(window,HWND_TOPMOST,rect.left,rect.top,width,height,SWP_NOACTIVATE);
     keep_visible(window);
     save_position(window);
@@ -556,20 +626,8 @@ static LRESULT CALLBACK window_proc(HWND window, UINT msg, WPARAM w, LPARAM l) {
     case WM_PAINT: {
         PAINTSTRUCT ps; HDC dc=BeginPaint(window,&ps);
         RECT rect; GetClientRect(window,&rect);
-        FillRect(dc,&rect,app.background_brush?app.background_brush:GetSysColorBrush(COLOR_WINDOW));
-        HFONT old=SelectObject(dc,app.font);
-        TEXTMETRICW metrics={0}; GetTextMetricsW(dc,&metrics);
-        SetBkMode(dc,TRANSPARENT); SetTextColor(dc,app.text_color);
-        int icon=scale(15), row_height=metrics.tmHeight>icon?metrics.tmHeight:icon;
-        int padding_x=scale(8), padding_y=scale(6), icon_gap=scale(7), row_gap=scale(3);
-        for (int i=0;i<2;++i) {
-            int top=padding_y+i*(row_height+row_gap);
-            int icon_y=top+(row_height-icon)/2;
-            RECT line={padding_x+icon+icon_gap,top,rect.right-padding_x,top+row_height};
-            DrawIconEx(dc,padding_x,icon_y,app.icons[i],icon,icon,0,NULL,DI_NORMAL);
-            DrawTextW(dc,app.lines[i],-1,&line,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX);
-        }
-        SelectObject(dc,old); EndPaint(window,&ps); return 0;
+        paint_panel(dc,rect);
+        EndPaint(window,&ps); return 0;
     }
     case WM_ERASEBKGND: return 1;
     case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
@@ -669,7 +727,6 @@ static bool configure(int count, wchar_t **args) {
     if (GetLastError()==ERROR_ALREADY_EXISTS) { app.duplicate=true; return false; }
     app.ui_scale=normalize_ui_scale(GetPrivateProfileIntW(L"window",L"ui_scale_percent",100,app.config));
     app.dark_theme=GetPrivateProfileIntW(L"window",L"dark_theme",0,app.config)!=0;
-    app.number_width=2;
     if (!*app.distro) GetPrivateProfileStringW(L"collector",L"distribution",L"",app.distro,256,app.config);
     else WritePrivateProfileStringW(L"collector",L"distribution",app.distro,app.config);
     LARGE_INTEGER counter; QueryPerformanceCounter(&counter);
@@ -699,6 +756,8 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE previous,LPWSTR command,int sho
     wc.hCursor=LoadCursorW(NULL,IDC_ARROW); wc.lpszClassName=L"MemoryMonitorWindow";
     if (!RegisterClassW(&wc)) return 1;
     RECT work; SystemParametersInfoW(SPI_GETWORKAREA,0,&work,0);
+    wcscpy(app.rows[0].status,L"— 等待采样");
+    wcscpy(app.rows[1].status,L"— 等待采集脚本更新");
     int width,height; window_dimensions(&width,&height);
     int x=(int)GetPrivateProfileIntW(L"window",L"x",work.right-width-scale(20),app.config);
     int y=(int)GetPrivateProfileIntW(L"window",L"y",work.top+scale(30),app.config);

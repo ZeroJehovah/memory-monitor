@@ -63,6 +63,11 @@ def make_icon(browser: str, name: str, foreground: str, output_name: str, tempor
         image = rendered.convert("RGBA").crop((0, 0, RENDER_SIZE, RENDER_SIZE))
     if image.size != (RENDER_SIZE, RENDER_SIZE) or image.getbbox() is None:
         raise SystemExit(f"Chromium produced an empty or incomplete {output_name} icon.")
+    # Map the visible art onto the ICO canvas so transparent SVG margins cannot
+    # shorten the logo when DrawIconEx is asked for the exact text ink height.
+    bounds = image.getchannel("A").getbbox()
+    if bounds != (0, 0, RENDER_SIZE, RENDER_SIZE):
+        image = image.crop(bounds).resize(image.size, Image.Resampling.LANCZOS)
     image.save(ASSETS / f"{output_name}.ico", format="ICO", sizes=[(size, size) for size in SIZES])
 
 
