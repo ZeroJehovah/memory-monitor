@@ -2,7 +2,7 @@
 
 ## 当前实现
 
-0.1.0 预览版已经实现原生 Windows 窗口、Windows API 采样、WSL 文件快照、脚本租约及构建/测试入口。当前采用 C17 + Win32 + GDI，Windows EXE 加一套 Bash 采集与启动脚本，不安装后台服务或启动项。版本唯一来源为 `VERSION`。
+预览版已经实现原生 Windows 窗口、Windows API 采样、WSL 文件快照、脚本租约及构建/测试入口。当前采用 C17 + Win32 + GDI，Windows EXE 加一套 Bash 采集与启动脚本，不安装后台服务或启动项。版本唯一来源为 `VERSION`。
 
 目标平台为 Windows x64 和 WSL 2；已经在 Windows 11 x64 运行。轻量预算仍需完整测量验收，真实休眠、显示器热拔插与 WSL 自然空闲退出影响尚未验证，不能把模拟消息测试当作这些实机场景通过。
 
@@ -19,6 +19,12 @@
 - Windows 窗口：接收快照、显示数据、处理交互和位置恢复，不执行阻塞 I/O。
 
 对应源码为 `core/metrics.c`、`windows/main.c`、`wsl/collector.sh` 与 `wsl/collector-lib.sh`。显示真实采样；合成数据只用于 `tests/`。
+
+## 主任务栏显示
+
+可选 Windhawk 模组使用 Windows 11 主任务栏原有的 Grid 或 StackPanel，在通知区最前面加入 168 个逻辑像素宽的双行元素。在 Grid 中单设自动宽度列，退出后元素折叠，该列宽度归零。任务栏与桌面共用同一组格式化前的行数据。源码模板在 `taskbar/memory-monitor.wh.cpp.in`，构建时从 VERSION 和已授权的 SVG 生成独立的 `.wh.cpp`。任务栏宿主部分改自 GPL-3.0 项目 [Taskbar Disk Space Label](https://github.com/ramensoftware/windhawk-mods/blob/494cecad37227b5dc5cf0e112ee8bd91c350281b/mods/taskbar-disk-space-label.wh.cpp)，模组许可证见 [COPYING](taskbar/COPYING)，图标许可见 [LICENSE](assets/icons/LICENSE)。
+
+勾选任务栏模式的查看器通过仅消息窗口 `MemoryMonitor.TaskbarFeed.1` 的标题发布两行文本，通过窗口属性发布单调时钟。模组每秒读取一次，3 秒无更新则折叠。面板完成布局后才向查看器确认当前心跳。确认中断约 4 秒后查看器重新显示悬浮窗。公开数据仅有两行文本和心跳，模组不读取磁盘快照、不另做采集。右键菜单由原查看器提供。
 
 ## 指标契约
 

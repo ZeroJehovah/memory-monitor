@@ -17,6 +17,11 @@
 #define ID_SIZE_SMALL 103
 #define ID_SIZE_NORMAL 104
 #define ID_SIZE_LARGE 105
+#define ID_TASKBAR 106
+#define TASKBAR_ACK (WM_APP + 31)
+#define TASKBAR_MENU (WM_APP + 32)
+#define TASKBAR_CLASS L"MemoryMonitor.TaskbarFeed.1"
+#define TASKBAR_TICK L"MemoryMonitor.Tick.1"
 #define PATH_CAP 1024
 #define ARRAY_COUNT(a) (sizeof(a)/sizeof((a)[0]))
 enum discovery { DISC_UNKNOWN, DISC_RUNNING, DISC_STOPPED, DISC_ABSENT, DISC_WSL1, DISC_NO_SELECTION };
@@ -33,7 +38,9 @@ static const wchar_t *const suffixes[FIELD_COUNT]={L" / ",L" G",L"%"};
 typedef struct { HDC dc; HBITMAP bitmap; HGDIOBJ original; uint32_t *pixels; int width,height; } surface;
 typedef struct {
     CRITICAL_SECTION lock;
-    HWND window;
+    HWND window, feed;
+    ULONGLONG taskbar_ack;
+    bool prefer_taskbar;
     HANDLE stop, threads[3], mutex;
     mm_memory windows;
     bool windows_ok;
@@ -568,6 +575,70 @@ static void refresh_text(void) {
         InvalidateRect(app.window,NULL,FALSE);
     }
 }
+/* A message-only window publishes just our two formatted rows. Explorer reads
+   the system-owned caption without sending a synchronous message to the UI. */
+static void publish_taskbar(void) {
+    if (!app.feed) return;
+    int widths[FIELD_COUNT]={4,4,5};
+    for (int i=0;i<2;++i) for (int j=0;j<FIELD_COUNT;++j) {
+        int length=(int)wcslen(app.rows[i].values[j]);
+        if (length>widths[j]) widths[j]=length;
+    }
+    wchar_t rows[2][128], caption[260], old[260];
+    for (int i=0;i<2;++i) {
+        const panel_row *r=&app.rows[i];
+        swprintf(rows[i],ARRAY_COUNT(rows[i]),L"%*ls / %*ls%ls %*ls%ls",
+                 widths[0],r->valid?r->values[0]:L"-",
+                 widths[1],r->valid?r->values[1]:L"-",r->valid?L" G":L"  ",
+                 widths[2],r->valid?r->values[2]:L"-",r->valid?L"%":L" ");
+    }
+    swprintf(caption,ARRAY_COUNT(caption),L"%ls\n%ls",rows[0],rows[1]);
+    GetWindowTextW(app.feed,old,ARRAY_COUNT(old));
+    if (wcscmp(old,caption)) SetWindowTextW(app.feed,caption);
+    SetPropW(app.feed,TASKBAR_TICK,(HANDLE)(UINT_PTR)(GetTickCount()|1u));
+    if (!IsWindowVisible(app.window) && GetTickCount64()-app.taskbar_ack>3500)
+        ShowWindow(app.window,SW_SHOWNOACTIVATE);
+}
+static LRESULT CALLBACK feed_proc(HWND hwnd,UINT msg,WPARAM w,LPARAM l) {
+    if (msg==TASKBAR_ACK && app.feed==hwnd && app.prefer_taskbar) {
+        DWORD tick=(DWORD)(UINT_PTR)GetPropW(hwnd,TASKBAR_TICK);
+        if (tick && tick==(DWORD)w) {
+            app.taskbar_ack=GetTickCount64();
+            if (IsWindowVisible(app.window)) ShowWindow(app.window,SW_HIDE);
+        }
+        return 0;
+    }
+    if (msg==TASKBAR_MENU && app.feed==hwnd && app.taskbar_ack &&
+        GetTickCount64()-app.taskbar_ack<=3500) {
+        PostMessageW(app.window,WM_CONTEXTMENU,0,(LPARAM)-1);
+        return 0;
+    }
+    return DefWindowProcW(hwnd,msg,w,l);
+}
+static void start_portable_taskbar_host(void) {
+    wchar_t directory[PATH_CAP],host[PATH_CAP];
+    DWORD length=GetModuleFileNameW(NULL,directory,PATH_CAP);
+    if (!length || length>=PATH_CAP) return;
+    wchar_t *end=wcsrchr(directory,L'\\');
+    if (!end) return;
+    *end=0;
+    if (!join_path(host,directory,L"Windhawk\\windhawk.exe")) return;
+    DWORD attributes=GetFileAttributesW(host);
+    if (attributes!=INVALID_FILE_ATTRIBUTES && !(attributes&FILE_ATTRIBUTE_DIRECTORY))
+        ShellExecuteW(NULL,L"open",host,L"-tray-only",directory,SW_SHOWNOACTIVATE);
+}
+static void apply_taskbar_mode(void) {
+    if (app.prefer_taskbar && !app.feed) {
+        app.feed=CreateWindowExW(0,TASKBAR_CLASS,L"",0,0,0,0,0,HWND_MESSAGE,NULL,app.instance,NULL);
+        publish_taskbar();
+        if (app.feed) start_portable_taskbar_host();
+    } else if (!app.prefer_taskbar && app.feed) {
+        DestroyWindow(app.feed);
+        app.feed=NULL;
+        app.taskbar_ack=0;
+        ShowWindow(app.window,SW_SHOWNOACTIVATE);
+    }
+}
 static void keep_visible(HWND window) {
     RECT r; GetWindowRect(window,&r);
     HMONITOR monitor=MonitorFromRect(&r,MONITOR_DEFAULTTONEAREST);
@@ -663,6 +734,12 @@ static void append_size_menu(HMENU menu) {
 static void handle_menu_command(HWND window,UINT command) {
     int scale_value;
     if (command==ID_EXIT) { PostMessageW(window,WM_CLOSE,0,0); return; }
+    if (command==ID_TASKBAR) {
+        app.prefer_taskbar=!app.prefer_taskbar;
+        WritePrivateProfileStringW(L"window",L"taskbar",app.prefer_taskbar?L"1":L"0",app.config);
+        apply_taskbar_mode();
+        return;
+    }
     if (command==ID_ABOUT) {
         MessageBoxW(window,
             L"显示：已用 / 总量 G · 百分比\n左键拖动；右键可切换亮暗主题和窗口大小，滚轮也可调节大小。\n\n两行数据每秒一起刷新，3 秒未更新即过期。异常显示 - / - -，详情见 data 下的 viewer.log 和 collector.log。\n关闭窗口后采集脚本自动退出。\n再次启动采集请从已运行的 WSL 执行 scripts/start.sh。\n\n预览版：未注册服务或开机启动。",
@@ -704,8 +781,11 @@ static void show_context_menu(HWND window,POINT point) {
     UINT chosen;
     if (!menu) return;
     if (app.dark_theme) flags|=MF_CHECKED;
-    AppendMenuW(menu,flags,ID_THEME_DARK,L"暗色主题");
-    append_size_menu(menu);
+    AppendMenuW(menu,MF_STRING|(app.prefer_taskbar?MF_CHECKED:0),ID_TASKBAR,L"在任务栏显示");
+    if (IsWindowVisible(window)) {
+        AppendMenuW(menu,flags,ID_THEME_DARK,L"暗色主题");
+        append_size_menu(menu);
+    }
     AppendMenuW(menu,MF_SEPARATOR,0,NULL);
     AppendMenuW(menu,MF_STRING,ID_ABOUT,L"使用说明");
     AppendMenuW(menu,MF_STRING,ID_EXIT,L"退出");
@@ -718,7 +798,7 @@ static void show_context_menu(HWND window,POINT point) {
 static LRESULT CALLBACK window_proc(HWND window, UINT msg, WPARAM w, LPARAM l) {
     switch(msg) {
     case WM_CREATE: app.window=window; return 0;
-    case WM_TIMER: refresh_text(); return 0;
+    case WM_TIMER: refresh_text(); if (!app.dragging) publish_taskbar(); return 0;
     case WM_PAINT: {
         PAINTSTRUCT ps; HDC dc=BeginPaint(window,&ps);
         RECT rect; GetClientRect(window,&rect);
@@ -757,7 +837,7 @@ static LRESULT CALLBACK window_proc(HWND window, UINT msg, WPARAM w, LPARAM l) {
         return 0;
     }
     case WM_COMMAND:
-        if (LOWORD(w)==ID_EXIT || LOWORD(w)==ID_ABOUT || LOWORD(w)==ID_THEME_DARK ||
+        if (LOWORD(w)==ID_TASKBAR || LOWORD(w)==ID_EXIT || LOWORD(w)==ID_ABOUT || LOWORD(w)==ID_THEME_DARK ||
             ui_scale_from_command(LOWORD(w))!=0) {
             handle_menu_command(window,LOWORD(w)); return 0;
         }
@@ -782,6 +862,7 @@ static LRESULT CALLBACK window_proc(HWND window, UINT msg, WPARAM w, LPARAM l) {
         return TRUE;
     case WM_CLOSE: save_position(window); DestroyWindow(window); return 0;
     case WM_DESTROY:
+        if (app.feed) { DestroyWindow(app.feed); app.feed=NULL; }
         KillTimer(window,1); SetEvent(app.stop);
         for (int i=0;i<3;++i) if (app.threads[i]) CancelSynchronousIo(app.threads[i]);
         PostQuitMessage(0); return 0;
@@ -822,6 +903,7 @@ static bool configure(int count, wchar_t **args) {
     if (!app.mutex) return false;
     if (GetLastError()==ERROR_ALREADY_EXISTS) { app.duplicate=true; return false; }
     app.ui_scale=normalize_ui_scale(GetPrivateProfileIntW(L"window",L"ui_scale_percent",100,app.config));
+    app.prefer_taskbar=GetPrivateProfileIntW(L"window",L"taskbar",0,app.config)!=0;
     app.dark_theme=GetPrivateProfileIntW(L"window",L"dark_theme",0,app.config)!=0;
     if (!*app.distro) GetPrivateProfileStringW(L"collector",L"distribution",L"",app.distro,256,app.config);
     else WritePrivateProfileStringW(L"collector",L"distribution",app.distro,app.config);
@@ -851,6 +933,9 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE previous,LPWSTR command,int sho
     WNDCLASSW wc={0}; wc.lpfnWndProc=window_proc; wc.hInstance=instance;
     wc.hCursor=LoadCursorW(NULL,IDC_ARROW); wc.lpszClassName=L"MemoryMonitorWindow";
     if (!RegisterClassW(&wc)) return 1;
+    WNDCLASSW feed_class={0}; feed_class.lpfnWndProc=feed_proc;
+    feed_class.hInstance=instance; feed_class.lpszClassName=TASKBAR_CLASS;
+    if (!RegisterClassW(&feed_class)) return 1;
     measure_ink();
     RECT work; SystemParametersInfoW(SPI_GETWORKAREA,0,&work,0);
     int width,height; window_dimensions(&width,&height);
@@ -865,6 +950,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE previous,LPWSTR command,int sho
     if (!diagnostics_start(app.data_dir)) return 1;
     keep_visible(window); refresh_text();
     ShowWindow(window,SW_SHOWNOACTIVATE); UpdateWindow(window); if (!SetTimer(window,1,MM_PERIOD_MS,NULL)) PostMessageW(window,WM_CLOSE,0,0);
+    apply_taskbar_mode();
     app.threads[0]=CreateThread(NULL,0,windows_worker,NULL,0,NULL);
     app.threads[1]=CreateThread(NULL,0,file_worker,NULL,0,NULL);
     app.threads[2]=CreateThread(NULL,0,discovery_worker,NULL,0,NULL);

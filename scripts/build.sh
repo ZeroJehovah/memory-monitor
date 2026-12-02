@@ -24,3 +24,5 @@ cp -a -- "$repo/assets/icons/." "$output/assets/icons/"
 "$toolchain/bin/x86_64-w64-mingw32-objdump" -p "$output/MemoryMonitor.exe" > "$build/pe-imports.txt"
 sha256sum "$output/MemoryMonitor.exe"
 printf 'Built %s\n' "$output/MemoryMonitor.exe"
+
+python3 "$repo/scripts/package-taskbar.py"

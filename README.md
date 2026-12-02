@@ -2,7 +2,7 @@
 
 Windows 原生内存监控悬浮窗，以 Windows 徽标和 Ubuntu 徽标标识两行数据，分别显示 Windows 与 WSL 2 内部的「已用 / 总量 G · 百分比」，均保留一位小数。静态单色图标嵌入 EXE；C17 + Win32 + GDI，不引入额外的运行时 UI 或图像库，轻量优先。
 
-**当前状态：0.1.0 预览版。Windows x64 程序与 WSL Bash 采集脚本已实现。** 实机验证及未完成项见下文；版本唯一来源为 [VERSION](VERSION)。
+**当前预览版支持 Windows 悬浮窗和主任务栏两种显示方式。** 实机验证及未完成项见下文；版本唯一来源为 [VERSION](VERSION)。
 
 ## 使用
 
@@ -25,9 +25,17 @@ Windows 和 WSL 每秒采样一次。窗口每秒取两边最新的有效数据�
 
 这里的「总量」表示系统可管理的物理内存总量；「当前可用」是仍可分配的量。已用量统一由总量减当前可用量得到。Windows 与 WSL 是两个观察视角，不能相加。
 
+## 在主任务栏显示
+
+在 Windows 11 x64 上，任务栏模式会将两行读数固定在主屏通知区域左侧。启动监控后，右键勾选「在任务栏显示」。面板出现后悬浮窗自动隐藏。在任务栏读数上右键取消勾选可恢复悬浮窗，选择「退出」会释放任务栏空间。面板颜色跟随任务栏，悬浮窗保留自己的主题、尺寸和位置。
+
+任务栏模式需要 [Windhawk](https://windhawk.net/) 和随构建产物提供的 `taskbar/memory-monitor.wh.cpp`。在 Windhawk 中选择「创建新模组」，将该文件的完整内容粘贴到编辑器，编译并启用。仅使用悬浮窗时无需安装 Windhawk。已配置的便携版若位于 EXE 同目录下的 `Windhawk/`，监控会在启用任务栏模式时启动它。使用独立安装的 Windhawk 时，从其自身入口启动即可。
+
+Windows 更新可能改变任务栏布局。扩展未就绪或退出时，监控会显示悬浮窗，仍可通过右键操作。卸载扩展时先切回悬浮窗，在 Windhawk 中移除 Memory Monitor 模组。任务栏适配代码与许可证随源文件提供。
+
 ## 构建与测试
 
-已验证构建环境为 Ubuntu 24.04 x64、Bash、curl、tar、xz-utils、sha256sum；Linux 核心测试还需要 GCC，脚本集成测试需要 Python 3。运行采集只需要 Bash 4.4+、util-linux 的 `flock`、`setsid`、coreutils 的 `mv`、`sleep`、`rm` 及 WSL 自带的互操作支持。
+已验证构建环境为 Ubuntu 24.04 x64、Bash、curl、tar、xz-utils、sha256sum、Python 3；Linux 核心测试还需要 GCC，脚本集成测试需要 Python 3。运行采集只需要 Bash 4.4+、util-linux 的 `flock`、`setsid`、coreutils 的 `mv`、`sleep`、`rm` 及 WSL 自带的互操作支持。
 
 ```bash
 bash scripts/test.sh
@@ -60,6 +68,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\measure.ps1 -Process
 ## 验证范围
 
 已在 Windows 11 x64 实机运行真实采集，并检查合成快照的计算、过期、格式错误、恢复、单实例、退出租约清理，以及模拟恢复消息、显示变化消息和 150% DPI 消息。本轮 Windows 冒烟检查还验证一位小数与 `G` 单位、百分比增至三位时仅扩展百分比列、大容量恢复后窗口收窄、亮暗背景及设置持久化、三个尺寸档、滚轮改尺寸、拖动捕获与延后刷新；Windows 截图逐像素核对图标上下边缘、数字列及右边距。Linux 核心测试启用 AddressSanitizer / UndefinedBehaviorSanitizer；脚本测试覆盖字段、单位、溢出、重复写入及租约失效。
+
+在 Windows 11 x64 主任务栏上已验证两行真实读数、按钮溢出后的固定占位、退出释放空间及扩展重连。可在已启用模组时运行 `tests/taskbar-layout.ps1`，出现溢出按钮时加 `-RequireOverflow` 验证边界。
 
 真实系统休眠、多显示器热拔插、WSL 自然空闲退出影响及完整 30 分钟整体资源预算验收仍待验证。后台脚本与跨系统 I/O 可能影响 WSL 存活，预览版不宣称已经满足这项约束；不会主动启停发行版来制造测试条件。
 

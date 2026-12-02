@@ -1,0 +1,46 @@
+# Run with a live taskbar viewer, after enabling its Windhawk module.
+param([switch]$RequireOverflow)
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,WindowsBase
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public class TaskbarLayoutNative {
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+    public static extern IntPtr FindWindow(string cls, IntPtr title);
+    [DllImport("user32.dll")]
+    public static extern bool SetProcessDpiAwarenessContext(IntPtr context);
+}
+'@
+[void][TaskbarLayoutNative]::SetProcessDpiAwarenessContext([IntPtr](-4))
+$hwnd = [TaskbarLayoutNative]::FindWindow('Shell_TrayWnd', [IntPtr]::Zero)
+$root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
+$items = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants,
+                       [System.Windows.Automation.Condition]::TrueCondition)
+function Find-Visible([string]$automationId) {
+    $items | Where-Object {
+        $_.Current.AutomationId -eq $automationId -and !$_.Current.IsOffscreen -and
+        $_.Current.BoundingRectangle.Width -gt 0
+    } | Sort-Object { $_.Current.BoundingRectangle.Left } | Select-Object -First 1
+}
+$panel = Find-Visible 'MemoryMonitorPanel'
+$tray = Find-Visible 'SystemTrayIcon'
+$overflow = Find-Visible 'OverflowButton'
+if (!$panel -or !$tray) { throw 'The taskbar monitor or notification area is missing' }
+$bounds = $panel.Current.BoundingRectangle
+foreach ($rowId in 'WinRow','WslRow') {
+    $row = Find-Visible $rowId
+    if (!$row -or !$row.Current.Name.Trim() -or !$bounds.Contains($row.Current.BoundingRectangle)) {
+        throw "Missing or clipped row: $rowId"
+    }
+}
+if ($RequireOverflow -and !$overflow) { throw 'Open more windows until the taskbar overflows' }
+if ($tray.Current.BoundingRectangle.Left -lt $bounds.Right) { throw 'Notification area overlaps the panel' }
+$buttons = @($items | Where-Object {
+    $_.Current.ClassName -eq 'Taskbar.TaskListButtonAutomationPeer' -and !$_.Current.IsOffscreen
+})
+if ($overflow) { $buttons += $overflow }
+foreach ($button in $buttons) {
+    if ($button.Current.BoundingRectangle.Right -gt $bounds.Left) { throw 'App area overlaps the panel' }
+}
+Write-Output "Both rows fit between the app buttons and notification area. Overflow: $([bool]$overflow)"
