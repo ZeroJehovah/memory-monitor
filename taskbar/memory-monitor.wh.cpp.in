@@ -52,22 +52,9 @@ using namespace winrt::Windows::UI::Xaml::Media;
 // Globals
 // -----------------------------------------------------------------------------
 
-[[clang::no_destroy]] static Grid g_panel{nullptr};
-struct Readout {
-    StackPanel text{nullptr};
-    TextBlock used{nullptr}, rest{nullptr};
-    FrameworkElement icon{nullptr}, slash{nullptr}, percent{nullptr};
-    std::wstring line;
-};
-[[clang::no_destroy]] static Readout g_rows[2];
-[[clang::no_destroy]] static StackPanel g_readouts{nullptr};
-static size_t g_lineLength{};
-static double g_rasterScale{};
-[[clang::no_destroy]] static SolidColorBrush g_highBrush{nullptr};
-static bool g_high[2]{};
-[[clang::no_destroy]] static MenuFlyout g_menu{nullptr};
-[[clang::no_destroy]] static std::array<MenuFlyoutItem::Click_revoker,3> g_menuClicks;
-static winrt::event_token g_menuToken{};
+// @PANEL_VIEW@
+using memory_monitor::PanelAction;
+[[clang::no_destroy]] static std::optional<memory_monitor::TaskbarPanel> g_view;
 static HWND g_feed{};
 
 static std::atomic<HWND> g_taskbarWnd{nullptr};
@@ -386,18 +373,11 @@ static void ReleaseOwnedXaml() {
         g_refreshTimer = nullptr;
     }
 
-    if (g_panel) {
-        g_panel.RightTapped(g_menuToken);
-        for (auto& click : g_menuClicks) click.revoke();
-        if (g_menu) { g_menu.Hide(); g_menu=nullptr; }
-        for (auto& row : g_rows) row={};
-        g_readouts=nullptr;
-        g_lineLength=0;
-        g_highBrush=nullptr;
-        g_high[0]=g_high[1]=false;
+    if (g_view) {
         g_feed=nullptr;
+        auto panelElement=g_view->element();
         auto parentElement =
-            VisualTreeHelper::GetParent(g_panel).try_as<FrameworkElement>();
+            VisualTreeHelper::GetParent(panelElement).try_as<FrameworkElement>();
 
         auto parent = parentElement.try_as<Panel>();
 
@@ -406,7 +386,7 @@ static void ReleaseOwnedXaml() {
 
             uint32_t index = 0;
 
-            if (children.IndexOf(g_panel, index)) {
+            if (children.IndexOf(panelElement, index)) {
                 children.RemoveAt(index);
             }
 
@@ -438,58 +418,15 @@ static void ReleaseOwnedXaml() {
         }
 
         g_labelColumn = nullptr;
-        g_panel = nullptr;
+        g_view.reset();
     }
-}
-
-// -----------------------------------------------------------------------------
-// Refit only when the column count or DPI changes. Prefer a native font size
-// to fractional Viewbox scaling, which snaps text and paths differently.
-static void FitReadouts() {
-    const size_t length=std::max(g_rows[0].line.size(),g_rows[1].line.size());
-    auto root=g_panel.XamlRoot();
-    if (!root) return;
-    const double scale=root.RasterizationScale();
-    if (length==g_lineLength && scale==g_rasterScale) return;
-    TextBlock digit;
-    digit.FontFamily(g_rows[0].used.FontFamily());
-    digit.TextLineBounds(TextLineBounds::Tight);
-    digit.UseLayoutRounding(false);
-    digit.Text(L"0");
-    // Choose the em size from an integral physical cap height. Otherwise a
-    // fractional top edge can add an extra raster row to the hinted digits.
-    digit.FontSize(100);
-    digit.Measure({1000,1000});
-    const double capPerEm=digit.DesiredSize().Height/100;
-    for (int px=std::max(1,(int)std::round(13*capPerEm*scale));px>=1;--px) {
-        const double height=px/scale;
-        const double size=height/capPerEm;
-        digit.FontSize(size);
-        digit.Measure({100,100});
-        const double advance=std::ceil(digit.DesiredSize().Width*scale)/scale;
-        for (auto& row : g_rows) {
-            row.used.FontSize(size);
-            row.rest.FontSize(size);
-            row.icon.Width(height);
-            row.icon.Height(height);
-            row.slash.Width(std::max(1.0,advance-2));
-            row.slash.Height(height);
-            row.percent.Width(advance);
-            row.percent.Height(height);
-            row.text.Margin({advance,0,advance,0});
-        }
-        g_readouts.Measure({1000,1000});
-        if (g_readouts.DesiredSize().Width<=g_panel.Width()) break;
-    }
-    g_lineLength=length;
-    g_rasterScale=scale;
 }
 
 // The viewer owns the message-only window and publishes a caption and a
 // monotonic heartbeat. Reading another process's DefWindowProc caption uses
 // the system's cached text and does not wait for its UI thread.
 static void RefreshPanel() {
-    if (!g_panel || g_unloading.load()) return;
+    if (!g_view || g_unloading.load()) return;
     HWND feed=FindWindowExW(HWND_MESSAGE,nullptr,TASKBAR_CLASS,nullptr);
     DWORD stamp=feed ? static_cast<DWORD>(reinterpret_cast<UINT_PTR>(
         GetPropW(feed,TASKBAR_TICK))) : 0;
@@ -500,39 +437,15 @@ static void RefreshPanel() {
     if (!second || second-caption<2 || !second[1] || !second[2] ||
         (caption[0]!=TASKBAR_NORMAL && caption[0]!=TASKBAR_HIGH) ||
         (second[1]!=TASKBAR_NORMAL && second[1]!=TASKBAR_HIGH)) {
-        if (g_feed && g_menu) g_menu.Hide();
-        g_panel.Visibility(Visibility::Collapsed);
+        g_view->hide();
         g_feed=nullptr;
         return;
     }
     *second++=0;
-    const wchar_t* lines[]={caption,second};
-    for (int i=0;i<2;++i) {
-        const bool high=lines[i][0]==TASKBAR_HIGH;
-        if (high!=g_high[i]) {
-            for (const auto& text : {g_rows[i].used,g_rows[i].rest}) {
-                if (high) text.Foreground(g_highBrush);
-                else text.ClearValue(TextBlock::ForegroundProperty());
-            }
-            g_high[i]=high;
-        }
-        auto& row=g_rows[i];
-        if (row.line!=lines[i]+1) {
-            std::wstring line=lines[i]+1;
-            auto slash=line.find(L'/');
-            if (slash==line.npos) { g_panel.Visibility(Visibility::Collapsed); return; }
-            bool percent=line.back()==L'%';
-            row.used.Text(line.substr(0,slash));
-            row.rest.Text(line.substr(slash+1,line.size()-slash-1-percent));
-            row.percent.Visibility(percent?Visibility::Visible:Visibility::Collapsed);
-            Automation::AutomationProperties::SetName(row.text,line);
-            row.line=std::move(line);
-        }
-    }
-    g_panel.Visibility(Visibility::Visible);
-    FitReadouts();
+    const wchar_t* lines[]={caption+1,second+1};
+    const bool high[]={caption[0]==TASKBAR_HIGH,second[0]==TASKBAR_HIGH};
     g_feed=feed;
-    if (g_panel.ActualWidth()>0 && g_panel.ActualHeight()>0 && g_panel.IsLoaded())
+    if (g_view->update(lines,high))
         PostMessageW(feed,TASKBAR_ACK,stamp,0);
 }
 static void TickPanel() noexcept {
@@ -588,77 +501,17 @@ static void AddMemoryPanel(void* param) {
 
     // A measured child of the tray reserves this width even when the app
     // buttons overflow. Uniform scaling also fits unusually large capacities.
-    auto markup=LR"XAML(<Grid xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Width="150" MaxHeight="38"
-        Background="Transparent" Visibility="Collapsed" VerticalAlignment="Center">
-        <Viewbox Stretch="Uniform" StretchDirection="DownOnly" HorizontalAlignment="Right">
-          <StackPanel x:Name="Rows"/>
-        </Viewbox></Grid>)XAML";
-    auto view=Markup::XamlReader::Load(markup).as<Grid>();
-    g_readouts=view.FindName(L"Rows").as<StackPanel>();
-    // Tight line bounds run from cap height to baseline. All three paths
-    // occupy this same band; the row margins provide the leading separately.
-    const auto rowMarkup=LR"XAML(<StackPanel xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Orientation="Horizontal" Margin="0,4">
-        <Path x:Name="Icon" VerticalAlignment="Bottom" Stretch="Fill" Fill="{Binding Foreground, ElementName=Used}" Data="@ICON@"/>
-        <StackPanel x:Name="Reading" Orientation="Horizontal">
-          <TextBlock x:Name="Used" FontFamily="Consolas" FontSize="13" TextLineBounds="Tight"/>
-          <Path x:Name="Slash" VerticalAlignment="Bottom" Stretch="Fill" Margin="1,0" Fill="{Binding Foreground, ElementName=Used}"
-                Data="M4,0 H5.2 L1.2,8 H0 Z"/>
-          <TextBlock x:Name="Rest" FontFamily="Consolas" FontSize="13" TextLineBounds="Tight"/>
-          <Path x:Name="Percent" VerticalAlignment="Bottom" Stretch="Fill" Fill="{Binding Foreground, ElementName=Used}"
-                Data="F0 M6.2,0 H7.4 L1.8,8 H0.6 Z M1.8,0 A1.8,2.1 0 1 1 1.79,0 Z M1.8,1 A0.8,1.1 0 1 0 1.81,1 Z M6.2,8 A1.8,2.1 0 1 1 6.21,8 Z M6.2,7 A0.8,1.1 0 1 0 6.19,7 Z"/>
-        </StackPanel>
-        </StackPanel>)XAML";
-    const wchar_t* icons[]={L"M0,0 H5 V5 H0 Z M7,0 H12 V5 H7 Z M0,7 H5 V12 H0 Z M7,7 H12 V12 H7 Z",
-                            L"@UBUNTU_PATH@"};
-    for (int i=0;i<2;++i) {
-        std::wstring xml=rowMarkup;
-        xml.replace(xml.find(L"@ICON@"),6,icons[i]);
-        auto root=Markup::XamlReader::Load(xml).as<StackPanel>();
-        auto& row=g_rows[i];
-        row.text=root.FindName(L"Reading").as<StackPanel>();
-        row.used=root.FindName(L"Used").as<TextBlock>();
-        row.rest=root.FindName(L"Rest").as<TextBlock>();
-        row.percent=root.FindName(L"Percent").as<FrameworkElement>();
-        row.icon=root.FindName(L"Icon").as<FrameworkElement>();
-        row.slash=root.FindName(L"Slash").as<FrameworkElement>();
-        Automation::AutomationProperties::SetAutomationId(row.text,i==0?L"WinRow":L"WslRow");
-        g_readouts.Children().Append(root);
-    }
-    g_highBrush=SolidColorBrush(winrt::Windows::UI::Color{255,219,64,64});
-    g_panel=view;
-    g_panel.Name(L"MemoryMonitorPanel");
-    Automation::AutomationProperties::SetAutomationId(g_panel,L"MemoryMonitorPanel");
-    Automation::AutomationProperties::SetName(g_panel,L"Memory Monitor");
-    g_menu=MenuFlyout();
-    struct Action { const wchar_t* label; const wchar_t* automationId; UINT command; };
-    constexpr Action actions[]={
-        {L"切换到悬浮窗",L"MemoryMonitorFloat",ID_TASKBAR},
-        {L"使用说明",L"MemoryMonitorHelp",ID_ABOUT},
-        {L"退出",L"MemoryMonitorExit",ID_EXIT}
-    };
-    for (size_t i=0;i<std::size(actions);++i) {
-        MenuFlyoutItem item;
-        item.Text(actions[i].label);
-        Automation::AutomationProperties::SetAutomationId(item,actions[i].automationId);
-        g_menuClicks[i]=item.Click(winrt::auto_revoke,[command=actions[i].command](auto&&,auto&&) {
-            if (g_feed) PostMessageW(g_feed,TASKBAR_COMMAND,command,0);
-        });
-        g_menu.Items().Append(item);
-    }
-    g_menuToken=g_panel.RightTapped([](auto&&,const Input::RightTappedRoutedEventArgs& args) {
-        if (g_feed) {
-            args.Handled(true);
-            g_menu.ShowAt(g_panel);
-        }
+    g_view.emplace([](PanelAction action) {
+        UINT command=action==PanelAction::Float ? ID_TASKBAR :
+                     action==PanelAction::Help ? ID_ABOUT : ID_EXIT;
+        if (g_feed) PostMessageW(g_feed,TASKBAR_COMMAND,command,0);
     });
-
+    auto panelElement=g_view->element();
     auto children = panel.Children();
     auto trayClass = winrt::get_class_name(tray);
 
     if (trayClass == L"Windows.UI.Xaml.Controls.StackPanel") {
-        children.InsertAt(0, g_panel);
+        children.InsertAt(0, panelElement);
     } else {
         auto trayGrid = tray.try_as<Grid>();
 
@@ -688,10 +541,10 @@ static void AddMemoryPanel(void* param) {
             Grid::SetColumn(child, Grid::GetColumn(child) + 1);
         }
 
-        Grid::SetColumn(g_panel, 0);
+        Grid::SetColumn(panelElement, 0);
 
 
-        children.InsertAt(0, g_panel);
+        children.InsertAt(0, panelElement);
     }
 
     g_refreshTimer = DispatcherTimer();

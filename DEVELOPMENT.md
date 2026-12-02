@@ -24,6 +24,15 @@
 
 可选 Windhawk 模组使用 Windows 11 主任务栏原有的 Grid 或 StackPanel，在通知区最前面加入 150 个逻辑像素宽的双行元素。在 Grid 中单设自动宽度列，退出后元素折叠，该列宽度归零。任务栏与桌面共用同一组格式化前的行数据。源码模板在 `taskbar/memory-monitor.wh.cpp.in`，构建时从 VERSION、共享消息定义和已授权的 Ubuntu SVG 生成独立的 `.wh.cpp`。任务栏宿主部分改自 GPL-3.0 项目 [Taskbar Disk Space Label](https://github.com/ramensoftware/windhawk-mods/blob/494cecad37227b5dc5cf0e112ee8bd91c350281b/mods/taskbar-disk-space-label.wh.cpp)，模组许可证见 [COPYING](taskbar/COPYING)，图标许可见 [LICENSE](assets/icons/LICENSE)。
 
+面板视图在 `taskbar/panel.hpp.in`。构建时生成的 `build/taskbar-panel.hpp` 可以在持有 Windows XAML 容器的程序中使用，只需要 Windows SDK 的 C++/WinRT 头文件。宿主在自己的界面线程创建 `memory_monitor::TaskbarPanel`，挂载其 `element()`，用 `update` 提供两行读数及高占用标记，通过回调接收菜单操作。构建脚本将同一个视图放入现有 Windhawk 模组。当前发行版的主任务栏占位仍由该模组提供。
+
+在仓库根执行 `python scripts/package-taskbar.py` 生成视图头文件。在带 Windows 10/11 SDK 的 x64 Visual Studio 开发命令行可构建独立视图测试。测试用本进程的 XAML 窗口加载合成读数，检查两行数据、告警颜色、无效状态和释放。
+
+```cmd
+cl /nologo /utf-8 /EHsc /std:c++20 /DUNICODE /D_UNICODE /Ibuild tests\taskbar-panel.cpp /Fobuild\taskbar-panel.obj /Febuild\taskbar-panel.exe /link windowsapp.lib ole32.lib oleaut32.lib user32.lib /MANIFEST:EMBED /MANIFESTINPUT:tests\taskbar-panel.manifest
+build\taskbar-panel.exe
+```
+
 勾选任务栏模式的查看器通过仅消息窗口 `MemoryMonitor.TaskbarFeed.3` 的标题一次发布两行文本，每行首字符是查看器根据有效样本判定的颜色标记（`=` 正常，`!` 高占用），模组取出标记后绘制，通过窗口属性发布单调时钟。模组每秒读取一次，3 秒无更新则折叠。面板完成布局后才向查看器确认当前心跳。确认中断约 4 秒后查看器重新显示悬浮窗。公开数据仅有带颜色标记的两行文本和心跳，模组不读取磁盘快照、不另做采集。任务栏面板用 XAML MenuFlyout 管理菜单焦点和关闭。查看器只接收用户选定的切换、说明或退出命令。
 
 任务栏两行使用同一等宽字体、图标尺寸和字符间距。查看器根据两行所需的最大位数确定已用量、总量、百分比的列宽，分别靠右放置保留一位小数的数值，使三列小数点上下对齐。斜杠和 G 不额外加空格，G 与百分比列间留一个空格。图标与首列之间、百分号右侧的边距均取当前字体一个数字的实际宽度。图标保持正方形。按当前 DPI 将字体的大写高度对齐到整像素，斜杠、百分号和图标共用这段高度。按两行较宽的读数选择能放入面板的字号。供辅助功能读取的行名称保留完整文字及符号。
