@@ -1,13 +1,15 @@
 param(
     [Parameter(Mandatory=$true)][string]$Exe,
     [string]$TaskbarDll,
-    [string]$ResultPath
+    [string]$ResultPath,
+    [string]$CaptureDirectory
 )
 $ErrorActionPreference='Stop'
 [Console]::OutputEncoding=[Text.Encoding]::UTF8
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
 Add-Type @'
 using System;
 using System.Text;
@@ -17,6 +19,10 @@ public class TaskbarInjectedNative {
     [StructLayout(LayoutKind.Sequential)] public struct Rect { public int Left,Top,Right,Bottom; }
     [DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern IntPtr FindWindow(string cls,string title);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+    [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd,out Rect rect);
+    [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hwnd,IntPtr dc,uint flags);
     [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc proc,IntPtr lparam);
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd,out uint pid);
     [DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr hwnd,StringBuilder text,int count);
@@ -55,6 +61,7 @@ public class TaskbarInjectedNative {
     }
 }
 '@
+[void][TaskbarInjectedNative]::SetThreadDpiAwarenessContext([IntPtr](-4))
 
 if (-not $TaskbarDll) {
     $TaskbarDll=Join-Path (Split-Path -Parent $Exe) 'MemoryMonitorTaskbar.dll'
@@ -102,12 +109,62 @@ function Explorer-Dll {
     if (-not $process) { return $null }
     $process.Modules | Where-Object { $_.ModuleName -eq 'MemoryMonitorTaskbar.dll' } | Select-Object -First 1
 }
-function Sample([int]$Sequence,[long]$Available=6442450944) {
+function Sample([int]$Sequence,[long]$Available=6442450944,[long]$Total=8589934592) {
     $temporary=Join-Path $data 'next.snapshot'
     $target=Join-Path $data 'wsl.snapshot'
-    $text="format=1${newline}session=injected-test${newline}sequence=$Sequence${newline}sampled_at=100${newline}total_bytes=8589934592${newline}available_bytes=$Available${newline}wsl_version=2${newline}"
+    $text="format=1${newline}session=injected-test${newline}sequence=$Sequence${newline}sampled_at=100${newline}total_bytes=$Total${newline}available_bytes=$Available${newline}wsl_version=2${newline}"
     [IO.File]::WriteAllText($temporary,$text,[Text.UTF8Encoding]::new($false))
     if (-not [TaskbarInjectedNative]::MoveFileEx($temporary,$target,1)) { throw 'Atomic snapshot replacement failed' }
+}
+
+function Assert-ReadoutLayout([string]$Label,[switch]$Placeholder) {
+    $panel=Find-Panel
+    $bounds=$panel.Current.BoundingRectangle
+    $anchors=@{}
+    foreach ($rowId in @('WinRow','WslRow')) {
+        $row=Find-PanelChild $panel $rowId
+        foreach ($field in @('Used','Slash','Total','Percent')) {
+            $element=Find-PanelChild $row $field
+            if (-not $element -or $element.Current.ClassName -ne 'TextBlock') {
+                throw "$Label $rowId $field must use a native font glyph"
+            }
+            $r=$element.Current.BoundingRectangle
+            if ($r.Left -lt $bounds.Left -or $r.Right -gt $bounds.Right -or
+                $r.Top -lt $bounds.Top -or $r.Bottom -gt $bounds.Bottom) {
+                throw "$Label $rowId $field is clipped by the panel"
+            }
+            if ($rowId -eq 'WinRow') { $anchors[$field]=$r }
+            elseif ([Math]::Abs($r.Right-$anchors[$field].Right) -gt 0.01 -or
+                    [Math]::Abs($r.Width-$anchors[$field].Width) -gt 0.01) {
+                throw "$Label $field columns are misaligned"
+            }
+            if ($rowId -eq 'WslRow' -and $field -eq 'Percent') {
+                $expected=if ($Placeholder) { '^-$' } else { '%$' }
+                if ($element.Current.Name -notmatch $expected) { throw "$Label percentage glyph is missing" }
+            }
+        }
+    }
+    if ($anchors['Percent'].Left-$anchors['Total'].Right -lt 1) {
+        throw "$Label is missing the space between G and the percentage"
+    }
+    if ($CaptureDirectory) {
+        [void][IO.Directory]::CreateDirectory($CaptureDirectory)
+        $wr=New-Object TaskbarInjectedNative+Rect
+        [void][TaskbarInjectedNative]::GetWindowRect($taskbar,[ref]$wr)
+        $bitmap=[Drawing.Bitmap]::new($wr.Right-$wr.Left,$wr.Bottom-$wr.Top)
+        $graphics=[Drawing.Graphics]::FromImage($bitmap)
+        try {
+            $dc=$graphics.GetHdc()
+            try {
+                if (-not [TaskbarInjectedNative]::PrintWindow($taskbar,$dc,2)) { throw 'Taskbar capture failed' }
+            } finally { $graphics.ReleaseHdc($dc) }
+            $crop=$bitmap.Clone([Drawing.Rectangle]::new([int]($bounds.Left-$wr.Left),0,
+                [int]$bounds.Width,$bitmap.Height),$bitmap.PixelFormat)
+            try { $crop.Save((Join-Path $CaptureDirectory "$Label.png"),[Drawing.Imaging.ImageFormat]::Png) }
+            finally { $crop.Dispose() }
+        } finally { $graphics.Dispose(); $bitmap.Dispose() }
+    }
+    return $anchors
 }
 
 try {
@@ -124,10 +181,11 @@ try {
     $passed.Add('viewer remotely loads its own DLL into Explorer without Windhawk')
 
     $rect=$panel.Current.BoundingRectangle
-    if ($rect.Width -lt 149 -or $rect.Width -gt 151 -or $rect.Height -le 0) {
+    $rasterScale=[TaskbarInjectedNative]::GetDpiForWindow($taskbar)/96.0
+    if ([Math]::Abs($rect.Width-150*$rasterScale) -gt 1 -or $rect.Height -le 0) {
         throw "Unexpected panel bounds: $($rect.Width)x$($rect.Height)"
     }
-    $passed.Add('SystemTrayFrameGrid contains a 150-pixel XAML panel')
+    $passed.Add('SystemTrayFrameGrid contains a 150-DIP XAML panel at the taskbar DPI')
 
     Sample 2
     $win=Wait-For {
@@ -145,6 +203,30 @@ try {
         throw "Unexpected taskbar rows: Windows='$($win.Current.Name)' WSL='$($wsl.Current.Name)'"
     }
     $passed.Add('both Windows and WSL rows update in Explorer XAML')
+
+    $normal=Assert-ReadoutLayout 'normal'
+    Sample 4 -Available 0
+    [void](Wait-For { (Find-PanelChild (Find-Panel) 'WslRow').Current.Name -match '100\.0%' } 8 '100 percent')
+    [void](Assert-ReadoutLayout 'percent-100')
+    Sample 5 -Available 0 -Total 8589934592000
+    [void](Wait-For { (Find-PanelChild (Find-Panel) 'WslRow').Current.Name -match '8000\.0/8000\.0G' } 8 'wide capacity')
+    $wide=Assert-ReadoutLayout 'wide'
+    [void](Wait-For { (Find-PanelChild (Find-Panel) 'WslRow').Current.Name -match '^\s*-' } 8 'stale placeholder')
+    $stale=Assert-ReadoutLayout 'stale' -Placeholder
+    foreach ($field in $wide.Keys) {
+        if ($stale[$field].Right -ne $wide[$field].Right -or $stale[$field].Width -ne $wide[$field].Width) {
+            throw "Stale sample changed the $field column"
+        }
+    }
+    Sample 6
+    [void](Wait-For { (Find-PanelChild (Find-Panel) 'WslRow').Current.Name -match '25\.0%' } 8 'restored sample')
+    $restored=Assert-ReadoutLayout 'restored'
+    foreach ($field in $normal.Keys) {
+        if ($restored[$field].Right -ne $normal[$field].Right -or $restored[$field].Width -ne $normal[$field].Width) {
+            throw "Restored sample did not restore the $field column"
+        }
+    }
+    $passed.Add('native symbols and aligned columns fit normal, 100 percent, wide, stale and restored readings')
 
     $taskbarRoot=[Windows.Automation.AutomationElement]::FromHandle($taskbar)
     $all=$taskbarRoot.FindAll([Windows.Automation.TreeScope]::Descendants,

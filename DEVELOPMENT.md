@@ -29,7 +29,7 @@
 
 宿主 DLL 从 `Shell_TrayWnd` 的 `TaskbandHWND` 取得 `CTaskBand` 和 `ITaskListWndSite` 虚表子对象，调用 `CTaskBand::GetTaskbarHost`，并从 `TaskbarHost::FrameHeight` 指令恢复 XAML 字段偏移。它递归找到 `SystemTrayFrameGrid`，在 Grid 第 0 列插入自动宽度列，将现有子元素列号加一；面板固定 150 逻辑像素，任务栏按钮和托盘内容因此真实重排。StackPanel 变体使用首个子元素插入路径。
 
-`WH_CALLWNDPROC` 和注册消息只负责把 XAML 操作调度到 Explorer 任务栏 UI 线程，不是初始注入机制。watchdog 每秒检查任务栏树，托盘重建后重新插入。面板沿用旧模组的 `Viewbox` 宽容量缩放、两行列对齐、高占用红色和 `MenuFlyout`。`Stop` 在 UI 线程移除元素和列、还原 Grid 列号并停止 timer；正常退出随后远程调用 `FreeLibrary`。
+`WH_CALLWNDPROC` 和注册消息只负责把 XAML 操作调度到 Explorer 任务栏 UI 线程，不是初始注入机制。watchdog 每秒检查任务栏树，托盘重建后重新插入。面板以 Segoe UI 原生 `TextBlock` 绘制数字、斜杠、G 与百分号，启用等宽数字并按三列测量宽度；不再用手画路径代替符号，也不通过 `Viewbox` 缩放整行。宽数值通过降低实际字号适配 150 逻辑像素，DPI 改变时重新测量。Windows 徽标由四个等大的矩形组成，每个边界对齐物理像素；Ubuntu 路径直接在最终尺寸栅格化。图标以数字高度对齐，文字保留原生基线及自然伸出，避免为追求完全相同的上下边缘而拉伸符号。G 与百分比之间显式保留一个普通空格的测量宽度。占位保留之前的列宽，布局仅在字段宽度或 DPI 变化时重算。保留两行列对齐、高占用红色和 `MenuFlyout`。`Stop` 在 UI 线程移除元素和列、还原 Grid 列号并停止 timer；正常退出随后远程调用 `FreeLibrary`。
 
 主程序 feed 消失超过 3 秒时，Explorer watchdog 会清理 XAML 并调用 `FreeLibraryAndExitThread` 自卸载，避免主进程崩溃后永久残留。Explorer 重启时旧进程句柄失效，管理器会重新定位并注入；ACK 超过 3.5 秒仍不可用时恢复悬浮窗。`viewer.log` 记录注入、符号解析、XAML 插入、ACK 和卸载失败。
 
@@ -41,7 +41,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tests\taskbar-injected.ps1 `
   -TaskbarDll "C:\path\to\MemoryMonitorTaskbar.dll"
 ```
 
-测试使用临时目录和合成快照，检查 Explorer 模块路径、150 像素 XAML 面板、Windows/WSL 两行、任务按钮和托盘边界重排、命令切换、DLL 卸载、重新注入、正常退出清理及异常退出自清理。锁屏时不能向 Explorer 发送真实鼠标事件，此时测试走同一 feed 命令通道并明确报告 `MenuPointerTested=false`；解锁桌面会执行原生菜单点击。
+测试使用临时目录和合成快照，检查 Explorer 模块路径、150 逻辑像素 XAML 面板、Windows/WSL 两行、任务按钮和托盘边界重排、命令切换、DLL 卸载、重新注入、正常退出清理及异常退出自清理；还检查原生符号、普通读数、100%、宽容量、过期占位和恢复后的列宽与边界。可传 `-CaptureDirectory` 保存各状态的任务栏截图供清晰度核对。锁屏时不能向 Explorer 发送真实鼠标事件，此时测试走同一 feed 命令通道并明确报告 `MenuPointerTested=false`；解锁桌面会执行原生菜单点击。
 
 ## 指标契约
 
