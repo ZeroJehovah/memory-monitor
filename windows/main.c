@@ -10,13 +10,8 @@
 #include "diagnostics.h"
 #include "resource.h"
 #include "version.h"
+#include "taskbar-overlay.h"
 
-#include "taskbar-protocol.h"
-
-#define ID_THEME_DARK 102
-#define ID_SIZE_SMALL 103
-#define ID_SIZE_NORMAL 104
-#define ID_SIZE_LARGE 105
 #define PATH_CAP 1024
 #define ARRAY_COUNT(a) (sizeof(a)/sizeof((a)[0]))
 enum discovery { DISC_UNKNOWN, DISC_RUNNING, DISC_STOPPED, DISC_ABSENT, DISC_WSL1, DISC_NO_SELECTION };
@@ -34,8 +29,7 @@ static const wchar_t suffixes[]=L"/G%";
 typedef struct { HDC dc; HBITMAP bitmap; HGDIOBJ original; uint32_t *pixels; int width,height; } surface;
 typedef struct {
     CRITICAL_SECTION lock;
-    HWND window, feed;
-    ULONGLONG taskbar_ack;
+    HWND window;
     bool prefer_taskbar;
     HANDLE stop, threads[3], mutex;
     mm_memory windows;
@@ -585,70 +579,37 @@ static void refresh_text(void) {
         InvalidateRect(app.window,NULL,FALSE);
     }
 }
-/* A message-only window publishes just our two formatted rows. Explorer reads
-   the system-owned caption without sending a synchronous message to the UI. */
-static void publish_taskbar(void) {
-    if (!app.feed) return;
-    const int used=numeric_field_chars(0),total=numeric_field_chars(1),percent=numeric_field_chars(2);
-    wchar_t rows[2][128], caption[260], old[260];
+static void taskbar_command(mm_taskbar_command command,void *context) {
+    (void)context;
+    UINT id=command==MM_TASKBAR_FLOAT?ID_TASKBAR:command==MM_TASKBAR_HELP?ID_ABOUT:
+           command==MM_TASKBAR_EXIT?ID_EXIT:0;
+    if (id) PostMessageW(app.window,WM_COMMAND,id,0);
+}
+static bool sync_taskbar_mode(void) {
+    if (!app.prefer_taskbar) {
+        mm_taskbar_overlay_hide();
+        if (!IsWindowVisible(app.window)) ShowWindow(app.window,SW_SHOWNOACTIVATE);
+        return false;
+    }
+    mm_taskbar_row rows[2]={0};
     for (int i=0;i<2;++i) {
-        const panel_row *r=&app.rows[i];
-        if (r->valid)
-            swprintf(rows[i],ARRAY_COUNT(rows[i]),L"%*ls/%*lsG %*ls%%",
-                     used,r->values[0],total,r->values[1],percent,r->values[2]);
-        else
-            swprintf(rows[i],ARRAY_COUNT(rows[i]),L"%*ls/%*ls %*ls",
-                     used,L"-",total+1,L"-",percent+1,L"-");
+        memcpy(rows[i].used,app.rows[i].values[0],sizeof rows[i].used);
+        memcpy(rows[i].total,app.rows[i].values[1],sizeof rows[i].total);
+        memcpy(rows[i].percent,app.rows[i].values[2],sizeof rows[i].percent);
+        rows[i].valid=app.rows[i].valid;
+        rows[i].high=app.rows[i].high;
     }
-    swprintf(caption,ARRAY_COUNT(caption),L"%lc%ls\n%lc%ls",
-             app.rows[0].high?TASKBAR_HIGH:TASKBAR_NORMAL,rows[0],
-             app.rows[1].high?TASKBAR_HIGH:TASKBAR_NORMAL,rows[1]);
-    GetWindowTextW(app.feed,old,ARRAY_COUNT(old));
-    if (wcscmp(old,caption)) SetWindowTextW(app.feed,caption);
-    SetPropW(app.feed,TASKBAR_TICK,(HANDLE)(UINT_PTR)(GetTickCount()|1u));
-    if (!IsWindowVisible(app.window) && GetTickCount64()-app.taskbar_ack>3500)
+    mm_taskbar_overlay_start(taskbar_command,NULL);
+    bool shown=mm_taskbar_overlay_update(rows);
+    if (shown) {
+        if (IsWindowVisible(app.window)) ShowWindow(app.window,SW_HIDE);
+    } else if (!IsWindowVisible(app.window)) {
         ShowWindow(app.window,SW_SHOWNOACTIVATE);
-}
-static LRESULT CALLBACK feed_proc(HWND hwnd,UINT msg,WPARAM w,LPARAM l) {
-    if (msg==TASKBAR_ACK && app.feed==hwnd && app.prefer_taskbar) {
-        DWORD tick=(DWORD)(UINT_PTR)GetPropW(hwnd,TASKBAR_TICK);
-        if (tick && tick==(DWORD)w) {
-            app.taskbar_ack=GetTickCount64();
-            if (IsWindowVisible(app.window)) ShowWindow(app.window,SW_HIDE);
-        }
-        return 0;
     }
-    if (msg==TASKBAR_COMMAND && (w==ID_TASKBAR || w==ID_ABOUT || w==ID_EXIT) &&
-        app.feed==hwnd && app.taskbar_ack &&
-        GetTickCount64()-app.taskbar_ack<=3500) {
-        PostMessageW(app.window,WM_COMMAND,w,0);
-        return 0;
-    }
-    return DefWindowProcW(hwnd,msg,w,l);
-}
-static void start_portable_taskbar_host(void) {
-    wchar_t directory[PATH_CAP],host[PATH_CAP];
-    DWORD length=GetModuleFileNameW(NULL,directory,PATH_CAP);
-    if (!length || length>=PATH_CAP) return;
-    wchar_t *end=wcsrchr(directory,L'\\');
-    if (!end) return;
-    *end=0;
-    if (!join_path(host,directory,L"Windhawk\\windhawk.exe")) return;
-    DWORD attributes=GetFileAttributesW(host);
-    if (attributes!=INVALID_FILE_ATTRIBUTES && !(attributes&FILE_ATTRIBUTE_DIRECTORY))
-        ShellExecuteW(NULL,L"open",host,L"-tray-only",directory,SW_SHOWNOACTIVATE);
+    return shown;
 }
 static void apply_taskbar_mode(void) {
-    if (app.prefer_taskbar && !app.feed) {
-        app.feed=CreateWindowExW(0,TASKBAR_CLASS,L"",0,0,0,0,0,HWND_MESSAGE,NULL,app.instance,NULL);
-        publish_taskbar();
-        if (app.feed) start_portable_taskbar_host();
-    } else if (!app.prefer_taskbar && app.feed) {
-        DestroyWindow(app.feed);
-        app.feed=NULL;
-        app.taskbar_ack=0;
-        ShowWindow(app.window,SW_SHOWNOACTIVATE);
-    }
+    sync_taskbar_mode();
 }
 static void keep_visible(HWND window) {
     RECT r; GetWindowRect(window,&r);
@@ -809,7 +770,7 @@ static void show_context_menu(HWND window,POINT point) {
 static LRESULT CALLBACK window_proc(HWND window, UINT msg, WPARAM w, LPARAM l) {
     switch(msg) {
     case WM_CREATE: app.window=window; return 0;
-    case WM_TIMER: refresh_text(); if (!app.dragging) publish_taskbar(); return 0;
+    case WM_TIMER: refresh_text(); if (!app.dragging) sync_taskbar_mode(); return 0;
     case WM_PAINT: {
         PAINTSTRUCT ps; HDC dc=BeginPaint(window,&ps);
         RECT rect; GetClientRect(window,&rect);
@@ -854,12 +815,16 @@ static LRESULT CALLBACK window_proc(HWND window, UINT msg, WPARAM w, LPARAM l) {
         }
         return DefWindowProcW(window,msg,w,l);
     case WM_EXITSIZEMOVE: finish_drag_move(window); return 0;
-    case WM_DISPLAYCHANGE: keep_visible(window); return 0;
+    case WM_DISPLAYCHANGE:
+        if (!app.prefer_taskbar) keep_visible(window);
+        sync_taskbar_mode();
+        return 0;
     case WM_DPICHANGED: {
         app.dpi=HIWORD(w); update_font(); update_icons(); measure_ink(); RECT *r=(RECT*)l;
         int width,height; window_dimensions(&width,&height);
         SetWindowPos(window,HWND_TOPMOST,r->left,r->top,width,height,SWP_NOACTIVATE);
-        keep_visible(window); save_position(window); InvalidateRect(window,NULL,FALSE); return 0;
+        keep_visible(window); save_position(window); InvalidateRect(window,NULL,FALSE);
+        sync_taskbar_mode(); return 0;
     }
     case WM_MOUSEWHEEL:
         adjust_ui_scale_from_wheel(window,GET_WHEEL_DELTA_WPARAM(w)); return 0;
@@ -869,11 +834,12 @@ static LRESULT CALLBACK window_proc(HWND window, UINT msg, WPARAM w, LPARAM l) {
             EnterCriticalSection(&app.lock); mm_reset(&app.tracker); app.windows_ok=false; LeaveCriticalSection(&app.lock);
             if (app.threads[1]) CancelSynchronousIo(app.threads[1]);
             refresh_text();
+            sync_taskbar_mode();
         }
         return TRUE;
     case WM_CLOSE: save_position(window); DestroyWindow(window); return 0;
     case WM_DESTROY:
-        if (app.feed) { DestroyWindow(app.feed); app.feed=NULL; }
+        mm_taskbar_overlay_shutdown();
         KillTimer(window,1); SetEvent(app.stop);
         for (int i=0;i<3;++i) if (app.threads[i]) CancelSynchronousIo(app.threads[i]);
         PostQuitMessage(0); return 0;
@@ -958,9 +924,6 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE previous,LPWSTR command,int sho
     WNDCLASSW wc={0}; wc.lpfnWndProc=window_proc; wc.hInstance=instance;
     wc.hCursor=LoadCursorW(NULL,IDC_ARROW); wc.lpszClassName=L"MemoryMonitorWindow";
     if (!RegisterClassW(&wc)) return 1;
-    WNDCLASSW feed_class={0}; feed_class.lpfnWndProc=feed_proc;
-    feed_class.hInstance=instance; feed_class.lpszClassName=TASKBAR_CLASS;
-    if (!RegisterClassW(&feed_class)) return 1;
     measure_ink();
     RECT work; SystemParametersInfoW(SPI_GETWORKAREA,0,&work,0);
     int width,height; window_dimensions(&width,&height);

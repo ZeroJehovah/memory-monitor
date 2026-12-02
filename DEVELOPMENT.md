@@ -2,7 +2,7 @@
 
 ## 当前实现
 
-预览版已经实现原生 Windows 窗口、Windows API 采样、WSL 文件快照、脚本租约及构建/测试入口。当前采用 C17 + Win32 + GDI，Windows EXE 加一套 Bash 采集与启动脚本，不安装后台服务或启动项。版本唯一来源为 `VERSION`。
+预览版已经实现原生 Windows 悬浮窗、主任务栏面板、Windows API 采样、WSL 文件快照、脚本租约及构建/测试入口。当前采用 C17 + Win32 + GDI，Windows EXE 加一套 Bash 采集与启动脚本，不安装后台服务、启动项或任务栏扩展。版本唯一来源为 `VERSION`。
 
 目标平台为 Windows x64 和 WSL 2；已经在 Windows 11 x64 运行。轻量预算仍需完整测量验收，真实休眠、显示器热拔插与 WSL 自然空闲退出影响尚未验证，不能把模拟消息测试当作这些实机场景通过。
 
@@ -17,25 +17,27 @@
 - Windows 文件读取器：单独后台线程每秒读取、校验并维护新鲜度；WSL 异常时最多每 30 秒执行只读列表查询，超时两秒，并通过 WSL API 查询版本。
 - 指标模型：验证原始值，计算已用量与百分比，记录采样时间、年龄和状态。
 - Windows 窗口：接收快照、显示数据、处理交互和位置恢复，不执行阻塞 I/O。
+- 任务栏面板：在主 UI 线程维护透明绘制窗口和隐藏命中窗口，跟随主任务栏位置与系统主题，不注入 Explorer。
 
-对应源码为 `core/metrics.c`、`windows/main.c`、`wsl/collector.sh` 与 `wsl/collector-lib.sh`。显示真实采样；合成数据只用于 `tests/`。
+对应源码为 `core/metrics.c`、`windows/main.c`、`windows/taskbar-overlay.c`、`wsl/collector.sh` 与 `wsl/collector-lib.sh`。显示真实采样；合成数据只用于 `tests/`。
 
 ## 主任务栏显示
 
-可选 Windhawk 模组使用 Windows 11 主任务栏原有的 Grid 或 StackPanel，在通知区最前面加入 150 个逻辑像素宽的双行元素。在 Grid 中单设自动宽度列，退出后元素折叠，该列宽度归零。任务栏与桌面共用同一组格式化前的行数据。源码模板在 `taskbar/memory-monitor.wh.cpp.in`，构建时从 VERSION、共享消息定义和已授权的 Ubuntu SVG 生成独立的 `.wh.cpp`。任务栏宿主部分改自 GPL-3.0 项目 [Taskbar Disk Space Label](https://github.com/ramensoftware/windhawk-mods/blob/494cecad37227b5dc5cf0e112ee8bd91c350281b/mods/taskbar-disk-space-label.wh.cpp)，模组许可证见 [COPYING](taskbar/COPYING)，图标许可见 [LICENSE](assets/icons/LICENSE)。
+任务栏模式完全位于 `MemoryMonitor.exe` 内。`windows/taskbar-overlay.c` 创建一个 150 × 32 逻辑像素的 layered Win32 窗口，并以 `TrayNotifyWnd.left - width` 固定在主屏通知区左侧。另一个近乎不可见的顶层命中窗口覆盖同一矩形，保证空白处也能接收右键并阻止点击穿透。两个窗口均以 `Shell_TrayWnd` 为 owner、保持 topmost，但不修改 Explorer 的窗口树或任务栏布局。
 
-面板视图在 `taskbar/panel.hpp.in`。构建时生成的 `build/taskbar-panel.hpp` 可以在持有 Windows XAML 容器的程序中使用，只需要 Windows SDK 的 C++/WinRT 头文件。宿主在自己的界面线程创建 `memory_monitor::TaskbarPanel`，挂载其 `element()`，用 `update` 提供两行读数及高占用标记，通过回调接收菜单操作。构建脚本将同一个视图放入现有 Windhawk 模组。当前发行版的主任务栏占位仍由该模组提供。
+绘制使用任务栏同款亮暗前景色和嵌入 ICO。视觉窗口以当前主题的黑或白作为色键透明背景，使任务栏背景直接透出；命中窗口使用 1/255 全局不透明度，资源成本仍归主进程。两行使用 Consolas，默认 150 个逻辑像素固定槽；容量变宽时统一缩小字体而不是扩展槽宽。行间共用图标列、已用量、总量和百分比列，斜杠与 `G` 不加空格。图标、文字、斜杠和百分号按数字墨迹高度对齐；命中窗口和视觉窗口的标题保留两行完整读数供窗口辅助技术读取。
 
-在仓库根执行 `python scripts/package-taskbar.py` 生成视图头文件。在带 Windows 10/11 SDK 的 x64 Visual Studio 开发命令行可构建独立视图测试。测试用本进程的 XAML 窗口加载合成读数，检查两行数据、告警颜色、无效状态和释放。
+主任务栏或通知区句柄变化时，每秒刷新会销毁旧面板并重新创建；Explorer 重启期间面板不可用则自动显示悬浮窗。右键菜单使用原生 `TrackPopupMenu`，提供「切换到悬浮窗」「使用说明」「退出」，选择后以主窗口 `WM_COMMAND` 推动状态变化。退出和切换模式都会同步销毁视觉窗口、命中窗口、字体、画刷与图标。
 
-```cmd
-cl /nologo /utf-8 /EHsc /std:c++20 /DUNICODE /D_UNICODE /Ibuild tests\taskbar-panel.cpp /Fobuild\taskbar-panel.obj /Febuild\taskbar-panel.exe /link windowsapp.lib ole32.lib oleaut32.lib user32.lib /MANIFEST:EMBED /MANIFESTINPUT:tests\taskbar-panel.manifest
-build\taskbar-panel.exe
+Windows 11 没有公开 API 让普通进程参与 Explorer 内部任务栏布局。本实现不注入、不挂钩 Explorer，因此面板能固定贴在通知区左侧但不强制任务栏按钮让出槽位；极端拥挤时可能覆盖最右侧任务按钮。需要参与布局就必须注入 Explorer，这与去除额外运行软件和便于归因资源占用的目标冲突。
+
+在解锁的 Windows 11 桌面运行：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File tests\taskbar-overlay.ps1 -Exe "C:\path\to\MemoryMonitor.exe"
 ```
 
-勾选任务栏模式的查看器通过仅消息窗口 `MemoryMonitor.TaskbarFeed.3` 的标题一次发布两行文本，每行首字符是查看器根据有效样本判定的颜色标记（`=` 正常，`!` 高占用），模组取出标记后绘制，通过窗口属性发布单调时钟。模组每秒读取一次，3 秒无更新则折叠。面板完成布局后才向查看器确认当前心跳。确认中断约 4 秒后查看器重新显示悬浮窗。公开数据仅有带颜色标记的两行文本和心跳，模组不读取磁盘快照、不另做采集。任务栏面板用 XAML MenuFlyout 管理菜单焦点和关闭。查看器只接收用户选定的切换、说明或退出命令。
-
-任务栏两行使用同一等宽字体、图标尺寸和字符间距。查看器根据两行所需的最大位数确定已用量、总量、百分比的列宽，分别靠右放置保留一位小数的数值，使三列小数点上下对齐。斜杠和 G 不额外加空格，G 与百分比列间留一个空格。图标与首列之间、百分号右侧的边距均取当前字体一个数字的实际宽度。图标保持正方形。按当前 DPI 将字体的大写高度对齐到整像素，斜杠、百分号和图标共用这段高度。按两行较宽的读数选择能放入面板的字号。供辅助功能读取的行名称保留完整文字及符号。
+测试使用本地临时数据目录和合成 WSL 快照，检查 owner/位置/150 像素槽、真实两行渲染、高占用红色、宽容量缩放、原生菜单和 Esc、切换悬浮窗、恢复任务栏及退出清理。
 
 ## 指标契约
 
@@ -100,7 +102,7 @@ Windows 每 5 秒原子更新 `viewer.lease`，包含本次窗口标识与递增
 
 测量启动阶段及预热后至少 30 分钟的运行情况，分别记录主进程和采集子进程的平均值、峰值、CPU 时间、调用次数及句柄变化。对比监控关闭、仅 Windows 采集、完整采集三种情况，单独报告 WSL 查询延迟与对空闲退出的影响。外部 WSL 进程无法准确计量时应标明缺口，不能据主进程推断整体达标。
 
-构建使用固定 `llvm-mingw 20261117` UCRT x64 工具链，下载 SHA-256 校验值由 `scripts/toolchain.sh` 记录，缓存位于仓库外；`scripts/build.sh` 生成版本资源、编译并记录 PE 导入表及产物哈希。依赖为系统 Win32 DLL 与 UCRT，没有额外 UI/语言运行时。工具链仅供构建，不分发进应用目录。
+构建使用固定 `llvm-mingw 20261117` UCRT x64 工具链，下载 SHA-256 校验值由 `scripts/toolchain.sh` 记录，缓存位于仓库外；`scripts/build.sh` 生成版本资源、编译并记录 PE 导入表及产物哈希。依赖为系统 Win32 DLL 与 UCRT，没有额外 UI、语言运行时或 Explorer 扩展。工具链仅供构建，不分发进应用目录。
 
 ## 测试与交付
 

@@ -5,6 +5,7 @@ toolchain=$(bash "$repo/scripts/toolchain.sh")
 build="$repo/build"
 output="$repo/dist/MemoryMonitor"
 mkdir -p "$build" "$output"
+find "$output" -mindepth 1 -delete
 read -r version < "$repo/VERSION"
 [[ $version =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] || exit 1
 printf '#define MM_VERSION "%s"\n#define MM_VERSION_NUM %s,%s,%s,0\n' \
@@ -13,7 +14,8 @@ printf '#define MM_VERSION "%s"\n#define MM_VERSION_NUM %s,%s,%s,0\n' \
     "$repo/windows/app.rc" -O coff -o "$build/resource.o"
 "$toolchain/bin/x86_64-w64-mingw32-clang" -std=c17 -Os -Wall -Wextra -Werror \
     -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -I "$build" -I "$repo/core" \
-    "$repo/windows/main.c" "$repo/windows/diagnostics.c" "$repo/core/metrics.c" "$build/resource.o" \
+    "$repo/windows/main.c" "$repo/windows/taskbar-overlay.c" "$repo/windows/diagnostics.c" \
+    "$repo/core/metrics.c" "$build/resource.o" \
     -municode -mwindows -static -Wl,--gc-sections -Wl,--no-insert-timestamp -s \
     -luser32 -lgdi32 -lshell32 -ladvapi32 -lole32 -o "$output/MemoryMonitor.exe"
 mkdir -p "$output/scripts" "$output/wsl" "$output/assets/icons"
@@ -24,5 +26,3 @@ cp -a -- "$repo/assets/icons/." "$output/assets/icons/"
 "$toolchain/bin/x86_64-w64-mingw32-objdump" -p "$output/MemoryMonitor.exe" > "$build/pe-imports.txt"
 sha256sum "$output/MemoryMonitor.exe"
 printf 'Built %s\n' "$output/MemoryMonitor.exe"
-
-python3 "$repo/scripts/package-taskbar.py"
