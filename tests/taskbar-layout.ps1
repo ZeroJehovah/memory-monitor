@@ -1,13 +1,16 @@
 # Run with a live taskbar viewer, after enabling its Windhawk module.
 param([switch]$RequireOverflow)
 $ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,WindowsBase
+Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,WindowsBase,System.Drawing
 Add-Type @'
 using System;
 using System.Runtime.InteropServices;
 public class TaskbarLayoutNative {
     [DllImport("user32.dll", CharSet=CharSet.Unicode)]
     public static extern IntPtr FindWindow(string cls, IntPtr title);
+    [StructLayout(LayoutKind.Sequential)] public struct Rect { public int Left,Top,Right,Bottom; }
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h,out Rect r);
+    [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h,IntPtr dc,uint flags);
     [DllImport("user32.dll")]
     public static extern bool SetProcessDpiAwarenessContext(IntPtr context);
 }
@@ -56,6 +59,53 @@ foreach ($rowId in 'WinRow','WslRow') {
         throw "Expected one digit of padding after $rowId"
     }
 }
+# Compare each symbol against digit ink in the captured taskbar. The right
+# padding supplies a background sample for each scanline on the textured tray.
+$trayRect=New-Object TaskbarLayoutNative+Rect
+if (-not [TaskbarLayoutNative]::GetWindowRect($hwnd,[ref]$trayRect)) { throw 'Missing taskbar rectangle' }
+$image=New-Object Drawing.Bitmap(($trayRect.Right-$trayRect.Left),($trayRect.Bottom-$trayRect.Top))
+$graphics=[Drawing.Graphics]::FromImage($image)
+try {
+    $dc=$graphics.GetHdc()
+    try { if (-not [TaskbarLayoutNative]::PrintWindow($hwnd,$dc,2)) { throw 'Taskbar capture failed' } }
+    finally { $graphics.ReleaseHdc($dc) }
+    foreach ($rowId in 'WinRow','WslRow') {
+        $row=Find-Visible $rowId
+        $line=$row.Current.Name
+        if (!$line.EndsWith('%')) { continue }
+        $used=$row.FindFirst([System.Windows.Automation.TreeScope]::Children,
+            (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::AutomationIdProperty,'Used')))
+        $rest=$row.FindFirst([System.Windows.Automation.TreeScope]::Children,
+            (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::AutomationIdProperty,'Rest')))
+        if (!$used -or !$rest) { throw "$rowId has no numeric text" }
+        $r=$row.Current.BoundingRectangle
+        $u=$used.Current.BoundingRectangle
+        $t=$rest.Current.BoundingRectangle
+        $band=@{}
+        foreach ($part in 'digits','icon','slash','percent') {
+            $left,$right=switch ($part) {
+                digits  { $u.Left; $u.Right }
+                icon    { $bounds.Left; $u.Left }
+                slash   { $u.Right; $t.Left }
+                percent { $t.Right; $r.Right }
+            }
+            $ys=@(for ($y=[int]$r.Top-2;$y -lt [int]$r.Bottom+2;$y++) {
+                $localY=$y-$trayRect.Top
+                $bg=$image.GetPixel(([int]$bounds.Right-2-$trayRect.Left),$localY)
+                for ($x=[int]$left;$x -lt [int]$right;$x++) {
+                    $p=$image.GetPixel(($x-$trayRect.Left),$localY)
+                    if ([Math]::Abs($p.R-$bg.R) -gt 32 -or [Math]::Abs($p.G-$bg.G) -gt 32 -or
+                        [Math]::Abs($p.B-$bg.B) -gt 32) { $y; break }
+                }
+            })
+            if (!$ys.Count) { throw "$rowId $part has no visible pixels" }
+            $band[$part]="$($ys[0])..$($ys[-1])"
+            if ($band[$part] -ne $band['digits']) {
+                throw "$rowId $part spans $($band[$part]), digits span $($band['digits'])"
+            }
+        }
+    }
+} finally { $graphics.Dispose(); $image.Dispose() }
 if ($RequireOverflow -and !$overflow) { throw 'Open more windows until the taskbar overflows' }
 if ($tray.Current.BoundingRectangle.Left -lt $bounds.Right) { throw 'Notification area overlaps the panel' }
 $buttons = @($items | Where-Object {

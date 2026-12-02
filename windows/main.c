@@ -30,7 +30,7 @@ typedef struct {
     int row_height, digit_width, point_width, field_width[FIELD_COUNT], suffix_width[FIELD_COUNT];
     int gap, text_x, first_y, row_step, client_width, client_height;
 } panel_layout;
-static const wchar_t *const suffixes[FIELD_COUNT]={L" / ",L" G",L"%"};
+static const wchar_t suffixes[]=L"/G%";
 typedef struct { HDC dc; HBITMAP bitmap; HGDIOBJ original; uint32_t *pixels; int width,height; } surface;
 typedef struct {
     CRITICAL_SECTION lock;
@@ -43,7 +43,11 @@ typedef struct {
     uint64_t windows_at, file_started;
     mm_tracker tracker;
     surface frame;
-    struct { int left[10], right_g, right_percent, right_dash, icon_size; } ink;
+    struct {
+        surface atlas; /* Normal and high-usage glyphs on the current background. */
+        RECT suffix[FIELD_COUNT];
+        int left[10], right_dash, digit_top, digit_height, color_step;
+    } ink;
     bool lease_failed;
     LONG generation;
     bool duplicate;
@@ -390,39 +394,51 @@ static bool size_surface(surface *s,HDC target,int width,int height) {
 }
 /* Measure visible glyph edges once for each font/theme, including ClearType pixels. */
 static void measure_ink(void) {
-    const wchar_t glyphs[]=L"0123456789G%-/";
+    const wchar_t glyphs[]=L"0123456789/G%-";
     HDC dc=GetDC(app.window);
     int cell=scale(32),height=scale(40),pad=scale(4),width=cell*(ARRAY_COUNT(glyphs)-1);
-    surface atlas={0};
-    app.ink.icon_size=scale(13);
-    if (dc && size_surface(&atlas,dc,width,height)) {
-        HGDIOBJ font=SelectObject(atlas.dc,app.font);
-        RECT bounds={0,0,width,height};
-        FillRect(atlas.dc,&bounds,app.background_brush);
-        SetBkMode(atlas.dc,TRANSPARENT);
-        SetTextColor(atlas.dc,app.text_color);
-        for (int i=0;glyphs[i];++i) TextOutW(atlas.dc,i*cell+pad,0,&glyphs[i],1);
-        GdiFlush();
-        uint32_t bg=atlas.pixels[0]&0xffffff;
-        int top=height,bottom=-1;
-        for (int i=0;glyphs[i];++i) {
-            int left=cell,right=-1;
-            for (int y=0;y<height;++y) for (int x=0;x<cell;++x) {
-                if ((atlas.pixels[y*width+i*cell+x]&0xffffff)==bg) continue;
-                if (y<top) top=y;
-                if (y>bottom) bottom=y;
-                if (x<left) left=x;
-                if (x>right) right=x;
-            }
-            int end=right-pad+1;
-            if (i<10) app.ink.left[i]=left-pad;
-            else if (glyphs[i]==L'G') app.ink.right_g=end;
-            else if (glyphs[i]==L'%') app.ink.right_percent=end;
-            else if (glyphs[i]==L'-') app.ink.right_dash=end;
+    surface *atlas=&app.ink.atlas;
+    if (dc && size_surface(atlas,dc,width,height*2)) {
+        HGDIOBJ font=SelectObject(atlas->dc,app.font);
+        RECT bounds={0,0,width,height*2};
+        FillRect(atlas->dc,&bounds,app.background_brush);
+        SetBkMode(atlas->dc,TRANSPARENT);
+        for (int high=0;high<=1;++high) {
+            SetTextColor(atlas->dc,high?RGB(219,64,64):app.text_color);
+            for (int i=0;glyphs[i];++i)
+                TextOutW(atlas->dc,i*cell+pad,high*height,&glyphs[i],1);
         }
-        if (bottom>=top) app.ink.icon_size=bottom-top+1;
-        SelectObject(atlas.dc,font);
-        release_surface(&atlas);
+        GdiFlush();
+        uint32_t bg=atlas->pixels[0]&0xffffff;
+        int digit_top=height,digit_bottom=0;
+        for (int i=0;glyphs[i];++i) {
+            RECT ink={(i+1)*cell,height,i*cell,0};
+            for (int y=0;y<height;++y) for (int x=i*cell;x<(i+1)*cell;++x) {
+                if ((atlas->pixels[y*width+x]&0xffffff)==bg) continue;
+                if (x<ink.left) ink.left=x;
+                if (x>=ink.right) ink.right=x+1;
+                if (y<ink.top) ink.top=y;
+                if (y>=ink.bottom) ink.bottom=y+1;
+            }
+            if (i<10) {
+                app.ink.left[i]=ink.left-i*cell-pad;
+                if (ink.top<digit_top) digit_top=ink.top;
+                if (ink.bottom>digit_bottom) digit_bottom=ink.bottom;
+            } else if (glyphs[i]==L'-') {
+                app.ink.right_dash=ink.right-i*cell-pad;
+            } else {
+                app.ink.suffix[i-10]=ink;
+            }
+        }
+        app.ink.digit_top=digit_top;
+        app.ink.digit_height=digit_bottom-digit_top;
+        app.ink.color_step=height;
+        SelectObject(atlas->dc,font);
+    } else {
+        release_surface(atlas);
+        app.ink.digit_top=scale(3);
+        app.ink.digit_height=scale(11);
+        app.ink.right_dash=scale(5);
     }
     if (dc) ReleaseDC(app.window,dc);
 }
@@ -444,7 +460,7 @@ static panel_layout measure_layout(HDC dc) {
     layout.row_step=layout.row_height+scale(3);
     layout.client_height=2*layout.first_y+layout.row_step+layout.row_height;
     layout.gap=scale(6);
-    layout.text_x=layout.gap+app.ink.icon_size+layout.gap;
+    layout.text_x=layout.gap+app.ink.digit_height+layout.gap;
     int digit_widths[10];
     if (GetCharWidth32W(dc,L'0',L'9',digit_widths)) {
         for (int i=0;i<10;++i)
@@ -456,9 +472,10 @@ static panel_layout measure_layout(HDC dc) {
     for (int field=0;field<FIELD_COUNT;++field) {
         int chars=numeric_field_chars(field);
         layout.field_width[field]=(chars-1)*layout.digit_width+layout.point_width;
-        layout.suffix_width[field]=text_width(dc,suffixes[field]);
-        if (field==1) layout.suffix_width[field]=text_width(dc,L" ")+app.ink.right_g;
-        if (field==2) layout.suffix_width[field]=app.ink.right_percent;
+        RECT ink=app.ink.suffix[field];
+        wchar_t glyph[]={suffixes[field],0};
+        layout.suffix_width[field]=app.ink.atlas.dc?ink.right-ink.left:text_width(dc,glyph);
+        if (field==1) layout.suffix_width[field]+=text_width(dc,L" ");
         numeric_width+=layout.field_width[field]+layout.suffix_width[field];
     }
     layout.client_width=layout.text_x+numeric_width+layout.gap+layout.gap;
@@ -480,11 +497,18 @@ static void draw_row_text(HDC dc,const panel_row *row,const panel_layout *layout
             int left=number_end-width, bearing=app.ink.left[value[0]-L'0'];
             TextOutW(dc,left-bearing,y,value,1);
             ExtTextOutW(dc,left+advances[0],y,0,NULL,value+1,length-1,advances+1);
-            TextOutW(dc,number_end,y,suffixes[field],(int)wcslen(suffixes[field]));
         } else {
             int right=field==0?number_end:end;
             TextOutW(dc,right-app.ink.right_dash,y,L"-",1);
-            if (field==0) TextOutW(dc,number_end,y,suffixes[0],3);
+        }
+        if (row->valid || field==0) {
+            RECT ink=app.ink.suffix[field];
+            int left=number_end+(field==1?text_width(dc,L" "):0);
+            if (app.ink.atlas.dc) {
+                StretchBlt(dc,left,y+app.ink.digit_top,ink.right-ink.left,app.ink.digit_height,
+                           app.ink.atlas.dc,ink.left,ink.top+row->high*app.ink.color_step,
+                           ink.right-ink.left,ink.bottom-ink.top,SRCCOPY);
+            } else TextOutW(dc,left,y,&suffixes[field],1);
         }
         x=end+(field==1?layout->gap:0);
     }
@@ -505,7 +529,6 @@ static void window_dimensions(int *width,int *height) {
 static void paint_panel(HDC target,RECT rect) {
     int width=rect.right,height=rect.bottom;
     if (!size_surface(&app.frame,target,width,height)) return;
-    uint32_t *pixels=app.frame.pixels;
     HDC dc=app.frame.dc;
     HGDIOBJ old_font=SelectObject(dc,app.font);
     panel_layout layout=measure_layout(dc);
@@ -513,27 +536,10 @@ static void paint_panel(HDC target,RECT rect) {
     SetBkMode(dc,TRANSPARENT);
     for (int i=0;i<2;++i) {
         SetTextColor(dc,app.rows[i].high?RGB(219,64,64):app.text_color);
-        draw_row_text(dc,&app.rows[i],&layout,layout.first_y+i*layout.row_step);
-    }
-
-    /* Read the same pixels we will present, after GDI has finished drawing both rows. */
-    GdiFlush();
-    uint32_t background=pixels[0]&0xffffff;
-    for (int i=0;i<2;++i) {
-        int y0=layout.first_y+i*layout.row_step, y1=y0+layout.row_height;
-        int top=y1, bottom=y0-1;
-        for (int y=y0;y<y1 && y<height;++y) {
-            for (int x=layout.text_x;x<width;++x) {
-                if ((pixels[y*width+x]&0xffffff)!=background) {
-                    if (y<top) top=y;
-                    bottom=y;
-                    break;
-                }
-            }
-        }
-        int size=bottom-top+1;
-        if (size<=0) { size=scale(13); top=y0+(layout.row_height-size)/2; }
-        DrawIconEx(dc,layout.gap,top,app.icons[i][app.rows[i].high],size,size,0,NULL,DI_NORMAL);
+        int y=layout.first_y+i*layout.row_step;
+        draw_row_text(dc,&app.rows[i],&layout,y);
+        DrawIconEx(dc,layout.gap,y+app.ink.digit_top,app.icons[i][app.rows[i].high],
+                   app.ink.digit_height,app.ink.digit_height,0,NULL,DI_NORMAL);
     }
     BitBlt(target,0,0,width,height,dc,0,0,SRCCOPY);
     SelectObject(dc,old_font);
@@ -985,6 +991,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE previous,LPWSTR command,int sho
        the Linux collector also stops when its lease ceases to advance. Never kill a WSL instance. */
     if (!clean) ExitProcess(2);
     release_surface(&app.frame);
+    release_surface(&app.ink.atlas);
     diagnostics_stop();
     CloseHandle(app.stop); ReleaseMutex(app.mutex); CloseHandle(app.mutex);
     if (app.font) DeleteObject(app.font);

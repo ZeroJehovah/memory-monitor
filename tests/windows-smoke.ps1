@@ -1,7 +1,7 @@
 param([Parameter(Mandatory=$true)][string]$Exe, [string]$ResultPath)
 $ErrorActionPreference='Stop'
 [Console]::OutputEncoding=[Text.Encoding]::UTF8
-Add-Type -AssemblyName System.Drawing
+Add-Type -AssemblyName System.Drawing,System.Windows.Forms
 Add-Type @'
 using System;
 using System.Runtime.InteropServices;
@@ -53,10 +53,29 @@ function Assert-PanelPixelLayout([string]$Label,[int]$SizePercent=100,[switch]$S
   $background=$bitmap.GetPixel(0,0).ToArgb()
   $expected=if ($Dark) { [Drawing.Color]::FromArgb(32,33,36) } else { [Drawing.Color]::White }
   if ($background -ne $expected.ToArgb()) { throw "$Label background color did not match the theme" }
+  # Locate the first separator independently from its y position. The title
+  # supplies digit counts; GDI supplies the advances at this font size.
+  $fontPixels=[Math]::Round(15*$scale, [MidpointRounding]::AwayFromZero)
+  $font=New-Object Drawing.Font('Segoe UI',[single]$fontPixels,[Drawing.GraphicsUnit]::Pixel)
+  $flags=[Windows.Forms.TextFormatFlags]'NoPadding,SingleLine,NoPrefix'
+  try {
+   $digit=[Windows.Forms.TextRenderer]::MeasureText($graphics,'0',$font,[Drawing.Size]::Empty,$flags).Width
+   $point=[Windows.Forms.TextRenderer]::MeasureText($graphics,'.',$font,[Drawing.Size]::Empty,$flags).Width
+   $slashAdvance=[Windows.Forms.TextRenderer]::MeasureText($graphics,'/',$font,[Drawing.Size]::Empty,$flags).Width
+   $pctAdvance=[Windows.Forms.TextRenderer]::MeasureText($graphics,'%',$font,[Drawing.Size]::Empty,$flags).Width
+  } finally { $font.Dispose() }
+  if (-not $StatusRow) {
+   $script:usedChars=4
+   foreach ($value in [regex]::Matches((Title),'(?:Windows|WSL): +([0-9]+\.[0-9])')) {
+    $script:usedChars=[Math]::Max($script:usedChars,$value.Groups[1].Length)
+   }
+  }
   $rows=@()
   for ($row=0;$row -lt 2;$row++) {
    $start=[int][Math]::Floor($height*$row/2); $end=[int][Math]::Floor($height*($row+1)/2)
    $ink=New-Object bool[] $width
+   $tops=New-Object int[] $width
+   $bottoms=New-Object int[] $width
    $redIcon=$false; $redText=$false
    $iconTop=$height; $iconBottom=-1; $textTop=$height; $textBottom=-1; $textRight=-1
    for ($y=$start;$y -lt $end;$y++) {
@@ -67,6 +86,8 @@ function Assert-PanelPixelLayout([string]$Label,[int]$SizePercent=100,[switch]$S
          [Math]::Abs($pixel.G-64) -lt 16 -and [Math]::Abs($pixel.B-64) -lt 16) {
       if ($x -lt $textStart) { $redIcon=$true } else { $redText=$true }
      }
+     if (-not $ink[$x]) { $tops[$x]=$y }
+     $bottoms[$x]=$y
      $ink[$x]=$true
      if ($x -lt $textStart) {
       $iconTop=[Math]::Min($iconTop,$y); $iconBottom=$y
@@ -82,14 +103,30 @@ function Assert-PanelPixelLayout([string]$Label,[int]$SizePercent=100,[switch]$S
    if ($HighRows -ge 0 -and ($redIcon -ne $expectedRed -or $redText -ne $expectedRed)) {
     throw "$Label row $row expected red=$expectedRed, saw icon=$redIcon text=$redText"
    }
-   # The slash descends below all numeric glyphs. Its bottom pixels locate the first column separator.
-   $slash=-1
-   for ($x=$textStart;$x -le $textRight;$x++) {
-    if ($bitmap.GetPixel($x,$textBottom).ToArgb() -ne $background) { $slash=$x; break }
-   }
    $runs=@([regex]::Matches((-join ($ink | ForEach-Object { if ($_) { '1' } else { '0' } })),'1+'))
-   $rows+=@{Right=$textRight; Slash=$slash; Runs=$runs}
    $padding=$runs[0].Index
+   $first=2*$padding+($iconBottom-$iconTop+1)
+   $slash=$first+($script:usedChars-1)*$digit+$point
+   # Check the lower-left tip immediately after the numeric column.
+   $tip=if ($ink[$slash]) { $slash } else { $slash+1 } # ClearType side bearing
+   if (-not $ink[$tip] -or $bottoms[$tip] -lt $iconBottom-1 -or $tops[$tip] -le $iconTop) {
+    throw "$Label row $row expected the slash at x=$slash, flush with the used column"
+   }
+   $ranges=@{slash=@($slash,($slash+$slashAdvance))}
+   if (-not ($StatusRow -and $row -eq 1)) {
+    $ranges['digits']=@($first,($slash-1))
+    $ranges['percent']=@(($textRight-$pctAdvance+1),$textRight)
+   }
+   foreach ($region in $ranges.Keys) {
+    $left,$right=$ranges[$region]
+    $columns=@($left..$right | Where-Object { $ink[$_] })
+    $top=($tops[$columns] | Measure-Object -Minimum).Minimum
+    $bottom=($bottoms[$columns] | Measure-Object -Maximum).Maximum
+    if ($top -ne $iconTop -or $bottom -ne $iconBottom) {
+     throw "$Label row $row has $region at y=$top..$bottom and icon at $iconTop..$iconBottom"
+    }
+   }
+   $rows+=@{Right=$textRight}
    if ($padding -ne $width-1-$textRight) { throw "$Label row $row has unequal outer margins" }
    if ($EqualGaps -and $row -eq 1) {
     $gaps=@()
@@ -103,15 +140,17 @@ function Assert-PanelPixelLayout([string]$Label,[int]$SizePercent=100,[switch]$S
     }
    }
    if ($StatusRow -and $row -eq 1) {
-    # The three hyphens and slash are the only visible text in the unavailable row.
-    $fields=@($runs | Where-Object {$_.Index -ge $textStart})
-    if ($fields.Count -ne 4) { throw "$Label expected three placeholders and slash" }
-    if ($fields[1].Index -gt $rows[0].Slash -or $fields[1].Index+$fields[1].Length -le $rows[0].Slash) {
-     throw "$Label placeholder separator shifted"
-    }
+    # Count the three short strokes on their common midline. Ignore the
+    # separator cell; its projection can touch the first dash horizontally.
+    $mid=$bottoms[$textRight]
+    $strokes=-join $(for ($x=$first;$x -le $textRight;$x++) {
+     if (($x -lt $slash -or $x -gt $slash+$slashAdvance+1) -and
+         $bitmap.GetPixel($x,$mid).ToArgb() -ne $background) { '1' } else { '0' }
+    })
+    if ([regex]::Matches($strokes,'1+').Count -ne 3) { throw "$Label expected three placeholders" }
    }
   }
-  if (-not $StatusRow -and ($rows[0].Right -ne $rows[1].Right -or $rows[0].Slash -ne $rows[1].Slash)) {
+  if (-not $StatusRow -and ($rows[0].Right -ne $rows[1].Right)) {
    throw "$Label has misaligned numeric columns"
   }
   $margin=$width-1-[Math]::Max($rows[0].Right,$rows[1].Right)
@@ -144,7 +183,7 @@ try {
  Wait-For { (Title) -match 'WSL: +2\.0 / +8\.0 G  +25\.0%' }
  $passed.Add('freshness baseline and formula')
  Assert-PanelPixelLayout 'Light theme' -HighRows 3
- $passed.Add('pixel-exact icon/text ink bounds and content-fit width (light)')
+ $passed.Add('numeric ink bounds for icons, slash and percent with compact spacing')
  [void][MonitorTestNative]::SendMessage($viewer.MainWindowHandle,0x111,[IntPtr]102,[IntPtr]::Zero)
  [void][MonitorTestNative]::UpdateWindow($viewer.MainWindowHandle)
  if ((Get-Content (Join-Path $directory 'window.ini') -Raw) -notmatch 'dark_theme=1') { throw 'Dark theme was not persisted' }
