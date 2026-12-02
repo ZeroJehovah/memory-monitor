@@ -12,10 +12,10 @@ with tempfile.TemporaryDirectory(prefix="memory-monitor-test-") as folder:
     lease = directory / "viewer.lease"
     lease.write_text("test-window 1\n")
     try:
-        first = subprocess.Popen(["bash", str(repo / "wsl/collector.sh"), folder, "1"],
+        first = subprocess.Popen(["bash", str(repo / "wsl/collector.sh"), folder],
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         children.append(first)
-        end = time.monotonic() + 5
+        end = time.monotonic() + 3
         while time.monotonic() < end:
             snapshot = directory / "wsl.snapshot"
             if snapshot.exists() and "sequence=2\n" in snapshot.read_text():
@@ -27,14 +27,14 @@ with tempfile.TemporaryDirectory(prefix="memory-monitor-test-") as folder:
             raise AssertionError("Collector did not advance")
         fields = dict(line.split("=", 1) for line in snapshot.read_text().splitlines())
         assert 0 <= int(fields["available_bytes"]) <= int(fields["total_bytes"])
-        duplicate = subprocess.run(["bash", str(repo / "wsl/collector.sh"), folder, "1"],
+        duplicate = subprocess.run(["bash", str(repo / "wsl/collector.sh"), folder],
                                    capture_output=True, timeout=3)
         assert duplicate.returncode == 3, duplicate
         lease.unlink()
         assert first.wait(timeout=4) == 0
         assert not list(directory.glob(".snapshot-*.tmp"))
         lease.write_text("crashed-window 1\n")
-        second = subprocess.Popen(["bash", str(repo / "wsl/collector.sh"), folder, "1"],
+        second = subprocess.Popen(["bash", str(repo / "wsl/collector.sh"), folder],
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         children.append(second)
         started = time.monotonic()

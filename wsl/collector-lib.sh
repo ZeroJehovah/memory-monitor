@@ -20,15 +20,20 @@ mm_kib_to_bytes() {
 }
 mm_read_meminfo() {
     local content key value unit extra total= available= seen_total=0 seen_available=0
+    MM_MEMINFO_ERROR="cannot read meminfo"
     content=$(< "$1") || return 1
+    MM_MEMINFO_ERROR="meminfo exceeds size limit"
     [[ ${#content} -lt 65536 ]] || return 1
     while read -r key value unit extra; do
         case $key in
             MemTotal:|MemAvailable:)
+                MM_MEMINFO_ERROR="$key invalid unit or trailing fields"
                 [[ $unit == kB && -z $extra ]] || return 1
+                MM_MEMINFO_ERROR="$key invalid or overflowing KiB count"
                 mm_normalize "$value" || return 1
                 value=$REPLY
                 mm_le "$value" 18014398509481983 || return 1
+                MM_MEMINFO_ERROR="duplicate $key"
                 if [[ $key == MemTotal: ]]; then
                     ((seen_total == 0)) || return 1
                     total=$value; seen_total=1
@@ -39,8 +44,11 @@ mm_read_meminfo() {
                 ;;
         esac
     done <<< "$content"
+    MM_MEMINFO_ERROR="missing MemTotal or MemAvailable"
     ((seen_total == 1 && seen_available == 1)) || return 1
+    MM_MEMINFO_ERROR="zero total or available exceeds total"
     [[ $total != 0 ]] && mm_le "$available" "$total" || return 1
+    MM_MEMINFO_ERROR=
     mm_kib_to_bytes "$total"; MM_TOTAL_BYTES=$REPLY
     mm_kib_to_bytes "$available"; MM_AVAILABLE_BYTES=$REPLY
 }

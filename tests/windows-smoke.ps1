@@ -34,7 +34,7 @@ function Panel-Rect {
  [void][MonitorTestNative]::GetWindowRect($viewer.MainWindowHandle,[ref]$rect)
  return $rect
 }
-function Assert-PanelPixelLayout([string]$Label,[int]$SizePercent=100,[switch]$StatusRow,[switch]$Dark) {
+function Assert-PanelPixelLayout([string]$Label,[int]$SizePercent=100,[switch]$StatusRow,[switch]$Dark,[switch]$EqualGaps) {
  $window=$viewer.MainWindowHandle
  $client=New-Object MonitorTestNative+Rect
  [void][MonitorTestNative]::GetClientRect($window,[ref]$client)
@@ -56,10 +56,12 @@ function Assert-PanelPixelLayout([string]$Label,[int]$SizePercent=100,[switch]$S
   $rows=@()
   for ($row=0;$row -lt 2;$row++) {
    $start=[int][Math]::Floor($height*$row/2); $end=[int][Math]::Floor($height*($row+1)/2)
+   $ink=New-Object bool[] $width
    $iconTop=$height; $iconBottom=-1; $textTop=$height; $textBottom=-1; $textRight=-1
    for ($y=$start;$y -lt $end;$y++) {
     for ($x=0;$x -lt $width;$x++) {
      if ($bitmap.GetPixel($x,$y).ToArgb() -eq $background) { continue }
+     $ink[$x]=$true
      if ($x -lt $textStart) {
       $iconTop=[Math]::Min($iconTop,$y); $iconBottom=$y
      } else {
@@ -75,13 +77,35 @@ function Assert-PanelPixelLayout([string]$Label,[int]$SizePercent=100,[switch]$S
    for ($x=$textStart;$x -le $textRight;$x++) {
     if ($bitmap.GetPixel($x,$textBottom).ToArgb() -ne $background) { $slash=$x; break }
    }
-   $rows+=@{Right=$textRight; Slash=$slash}
+   $runs=@([regex]::Matches((-join ($ink | ForEach-Object { if ($_) { '1' } else { '0' } })),'1+'))
+   $rows+=@{Right=$textRight; Slash=$slash; Runs=$runs}
+   $padding=$runs[0].Index
+   if ($padding -ne $width-1-$textRight) { throw "$Label row $row has unequal outer margins" }
+   if ($EqualGaps -and $row -eq 1) {
+    $gaps=@()
+    for ($i=1;$i -lt $runs.Count;$i++) { $gaps+=($runs[$i].Index-$runs[$i-1].Index-$runs[$i-1].Length) }
+    $percentEnd=$runs.Count-1
+    $groupGaps=@(for ($i=1;$i -lt $runs.Count;$i++) {
+     if ($runs[$i].Index -gt $slash -and $i -le $percentEnd) { $gaps[$i-1] }
+    })
+    if ($gaps[0] -ne $padding -or ($groupGaps | Measure-Object -Maximum).Maximum -ne $padding) {
+     throw "$Label expected $padding pixel gaps around full numeric groups, saw $gaps"
+    }
+   }
+   if ($StatusRow -and $row -eq 1) {
+    # The three hyphens and slash are the only visible text in the unavailable row.
+    $fields=@($runs | Where-Object {$_.Index -ge $textStart})
+    if ($fields.Count -ne 4) { throw "$Label expected three placeholders and slash" }
+    if ($fields[1].Index -gt $rows[0].Slash -or $fields[1].Index+$fields[1].Length -le $rows[0].Slash) {
+     throw "$Label placeholder separator shifted"
+    }
+   }
   }
   if (-not $StatusRow -and ($rows[0].Right -ne $rows[1].Right -or $rows[0].Slash -ne $rows[1].Slash)) {
    throw "$Label has misaligned numeric columns"
   }
   $margin=$width-1-[Math]::Max($rows[0].Right,$rows[1].Right)
-  if ($margin -lt 1 -or $margin -gt [Math]::Ceiling(4*$scale)) {
+  if ([Math]::Abs($margin-6*$scale) -gt 1) {
    throw "$Label has $margin unused pixels at the right edge"
   }
  } finally { $graphics.Dispose(); $bitmap.Dispose() }
@@ -160,26 +184,39 @@ try {
  $duplicate=Start-Process -FilePath $Exe -ArgumentList ('--data-dir "'+$directory+'"') -PassThru
  if (-not $duplicate.WaitForExit(5000) -or $duplicate.ExitCode-ne 3) { throw 'Single instance failed' }
  $duplicate.Dispose(); $passed.Add('duplicate viewer exits without changing lease')
- Wait-For { (Title) -match ([char]0x8fc7+[string][char]0x671f) } 20
+ Wait-For { (Title) -match 'WSL: - / - -$' }
+ Wait-For { (Get-Content (Join-Path $directory 'viewer.log') -Raw) -match 'sample expired.*last_sequence=2' }
+ Assert-PanelPixelLayout 'Stale placeholder' -StatusRow
  if ((Title) -notmatch 'Windows: +[0-9]') { throw 'Windows updates stopped with WSL' }
  $passed.Add('stale data and independent Windows sampling')
  Sample 3
  Wait-For { (Title) -match 'WSL: +2\.0 / +8\.0 G' }
  $passed.Add('recovery after stale data')
  [IO.File]::WriteAllText((Join-Path $directory 'wsl.snapshot'),"format=1`n",(New-Object Text.UTF8Encoding($false)))
- Wait-For { (Title) -match ([char]0x683c+[string][char]0x5f0f) }
+ Wait-For { (Title) -match 'WSL: - / - -$' }
+ Wait-For { (Get-Content (Join-Path $directory 'viewer.log') -Raw) -match 'missing required snapshot fields.*bytes_read=9' }
  Assert-PanelPixelLayout 'Error status' -StatusRow
  Sample 4
  Wait-For { (Title) -match 'WSL: +2\.0 / +8\.0 G' }
  $passed.Add('malformed snapshot and recovery')
+ $errorMarker=Join-Path $directory 'wsl.snapshot'
+ [IO.File]::WriteAllText($errorMarker,"error=meminfo`n",(New-Object Text.UTF8Encoding($false)))
+ Wait-For { (Title) -match 'WSL: - / - -$' }
+ Wait-For { (Get-Content (Join-Path $directory 'viewer.log') -Raw) -match 'collector could not sample /proc/meminfo' }
+ [IO.File]::Delete($errorMarker)
+ Wait-For { (Get-Content (Join-Path $directory 'viewer.log') -Raw) -match 'cannot open wsl.snapshot; win32=2' }
+ $passed.Add('producer failure marker and file-open diagnostics')
+ Sample 5
+ Wait-For { (Title) -match 'WSL: +2\.0 / +8\.0 G' }
  [void][MonitorTestNative]::SendMessage($viewer.MainWindowHandle,0x218,[IntPtr]0x12,[IntPtr]::Zero)
+ if ((Title) -notmatch 'Windows: - / - - \| WSL: - / - -$') { throw 'Resume did not clear both rows together' }
  Start-Sleep -Seconds 2
  if ((Title) -match 'WSL: +2\.0 / +8\.0 G') { throw 'Resume reused stale baseline' }
- Sample 5
+ Sample 6
  Wait-For { (Title) -match 'WSL: +2\.0 / +8\.0 G' }
  $passed.Add('simulated resume invalidates cached sample')
  $beforePercentGrowth=Panel-Rect
- $text="format=1`nsession=synthetic`nsequence=6`nsampled_at=100`ntotal_bytes=8589934592`navailable_bytes=0`nwsl_version=2`n"
+ $text="format=1`nsession=synthetic`nsequence=7`nsampled_at=100`ntotal_bytes=8589934592`navailable_bytes=0`nwsl_version=2`n"
  [IO.File]::WriteAllText((Join-Path $directory 'wsl.snapshot'),$text,(New-Object Text.UTF8Encoding($false)))
  Wait-For { (Title) -match 'WSL: +8\.0 / +8\.0 G  +100\.0%' }
  $afterPercentGrowth=Panel-Rect
@@ -191,15 +228,19 @@ try {
  Assert-PanelPixelLayout 'Three-digit percentage'
  $passed.Add('only the percentage column grows at 100 percent')
  $beforeCapacityGrowth=Panel-Rect
- $text="format=1`nsession=synthetic`nsequence=7`nsampled_at=100`ntotal_bytes=8589934592000`navailable_bytes=6442450944000`nwsl_version=2`n"
+ $text="format=1`nsession=synthetic`nsequence=8`nsampled_at=100`ntotal_bytes=8589934592000`navailable_bytes=6442450944000`nwsl_version=2`n"
  [IO.File]::WriteAllText((Join-Path $directory 'wsl.snapshot'),$text,(New-Object Text.UTF8Encoding($false)))
  Wait-For { (Title) -match 'WSL: +2000\.0 / +8000\.0 G' }
  $afterCapacityGrowth=Panel-Rect
  if (($afterCapacityGrowth.Right-$afterCapacityGrowth.Left)-le ($beforeCapacityGrowth.Right-$beforeCapacityGrowth.Left)) {
   throw 'Wider memory numbers did not expand the panel'
  }
- Assert-PanelPixelLayout 'Wide capacity'
- Sample 8
+ Assert-PanelPixelLayout 'Wide capacity' -EqualGaps
+ Wait-For { (Title) -match 'WSL: - / - -$' }
+ $staleWide=Panel-Rect
+ if ($staleWide.Right-$staleWide.Left -ne $afterCapacityGrowth.Right-$afterCapacityGrowth.Left) { throw 'Placeholder shrank the wider columns' }
+ Assert-PanelPixelLayout 'Wide placeholder' -StatusRow
+ Sample 9
  Wait-For { (Title) -match 'WSL: +2\.0 / +8\.0 G' }
  $restored=Panel-Rect
  if (($restored.Right-$restored.Left) -ne ($beforePercentGrowth.Right-$beforePercentGrowth.Left)) {

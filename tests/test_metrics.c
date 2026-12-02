@@ -5,7 +5,7 @@
 #include <string.h>
 
 static const char valid[]="format=1\nsession=test-session\nsequence=1\nsampled_at=100\ntotal_bytes=8589934592\navailable_bytes=6442450944\nwsl_version=2\n";
-static void snapshot_bad(const char *s) { mm_snapshot out; assert(!mm_parse_snapshot(s,strlen(s),&out)); }
+static void snapshot_bad(const char *s) { mm_snapshot out; assert(mm_snapshot_error(s,strlen(s),&out)); }
 int main(void) {
     mm_memory m={UINT64_MAX,0};
     assert(mm_memory_valid(m) && mm_percent(m)==100.0);
@@ -29,13 +29,13 @@ int main(void) {
     good="MemTotal: 18014398509481983 kB\nMemAvailable: 0 kB\n";
     assert(mm_parse_meminfo(good,strlen(good),&m)); assert(m.total==UINT64_MAX-1023);
     mm_snapshot s;
-    assert(mm_parse_snapshot(valid,strlen(valid),&s)); assert(mm_percent(s.memory)==25.0);
+    assert(!mm_snapshot_error(valid,strlen(valid),&s)); assert(mm_percent(s.memory)==25.0);
     snapshot_bad("format=1\n");
     char buffer[4096]; snprintf(buffer,sizeof buffer,"%ssequence=2\n",valid); snapshot_bad(buffer);
     snprintf(buffer,sizeof buffer,"%sunknown=2\n",valid); snapshot_bad(buffer);
-    memcpy(buffer,valid,sizeof valid); buffer[10]=0; assert(!mm_parse_snapshot(buffer,strlen(valid),&s));
-    assert(!mm_parse_snapshot(valid,strlen(valid)-1,&s));
-    assert(!mm_parse_snapshot(valid,MM_MAX_SNAPSHOT+1,&s));
+    memcpy(buffer,valid,sizeof valid); buffer[10]=0; assert(mm_snapshot_error(buffer,strlen(valid),&s));
+    assert(mm_snapshot_error(valid,strlen(valid)-1,&s));
+    assert(mm_snapshot_error(valid,MM_MAX_SNAPSHOT+1,&s));
     const char *invalid_snapshot[] = {
         "format=2\nsession=x\nsequence=1\nsampled_at=1\ntotal_bytes=1\navailable_bytes=0\nwsl_version=2\n",
         "format=1\nsession=x\nsequence=0\nsampled_at=1\ntotal_bytes=1\navailable_bytes=0\nwsl_version=2\n",
@@ -44,13 +44,13 @@ int main(void) {
         "format=1\nsession=bad session\nsequence=1\nsampled_at=1\ntotal_bytes=1\navailable_bytes=0\nwsl_version=2\n"
     };
     for(size_t i=0;i<sizeof invalid_snapshot/sizeof *invalid_snapshot;++i) snapshot_bad(invalid_snapshot[i]);
-    assert(mm_parse_snapshot(valid,strlen(valid),&s));
+    assert(!mm_snapshot_error(valid,strlen(valid),&s));
     mm_tracker t; mm_reset(&t);
     mm_observe(&t,&s,1000); assert(t.status==MM_WAITING && !t.live);
-    mm_observe(&t,&s,6000); assert(t.status==MM_WAITING && t.observed_at==1000);
+    mm_observe(&t,&s,3999); assert(t.status==MM_WAITING && t.observed_at==1000);
     ++s.sequence; mm_observe(&t,&s,7000); assert(t.status==MM_OK && t.live);
-    mm_observe(&t,&s,21999); assert(t.status==MM_OK && t.observed_at==7000);
-    mm_observe(&t,&s,22000); assert(t.status==MM_STALE);
+    mm_observe(&t,&s,9999); assert(t.status==MM_OK && t.observed_at==7000);
+    mm_observe(&t,&s,10000); assert(t.status==MM_STALE);
     ++s.sequence; mm_observe(&t,&s,23000); assert(t.status==MM_OK);
     --s.sequence; mm_observe(&t,&s,24000); assert(t.status==MM_INVALID);
     s.sequence+=2; mm_observe(&t,&s,25000); assert(t.status==MM_OK);

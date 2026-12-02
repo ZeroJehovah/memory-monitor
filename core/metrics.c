@@ -62,16 +62,18 @@ bool mm_parse_meminfo(const char *text, size_t length, mm_memory *out) {
     *out = value;
     return true;
 }
-bool mm_parse_snapshot(const char *text, size_t length, mm_snapshot *out) {
+const char *mm_snapshot_error(const char *text, size_t length, mm_snapshot *out) {
     mm_snapshot sample = {0};
     size_t pos = 0;
     unsigned seen = 0;
-    if (!text || !length || length > MM_MAX_SNAPSHOT) return false;
+    if (!text || !length || length > MM_MAX_SNAPSHOT) return "invalid snapshot length";
+    if (length==sizeof("error=meminfo\n")-1 && !memcmp(text,"error=meminfo\n",length))
+        return "collector could not sample /proc/meminfo (see collector.log)";
     while (pos < length) {
         char line[256];
-        if (!next_line(text,length,&pos,line,sizeof line)) return false;
+        if (!next_line(text,length,&pos,line,sizeof line)) return "truncated, overlong or binary snapshot line";
         char *key = trim(line), *equals = strchr(key,'=');
-        if (!equals) return false;
+        if (!equals) return "missing field delimiter";
         *equals = 0;
         char *value = trim(equals + 1);
         key = trim(key);
@@ -84,32 +86,34 @@ bool mm_parse_snapshot(const char *text, size_t length, mm_snapshot *out) {
         else if (!strcmp(key,"total_bytes")) bit = 16;
         else if (!strcmp(key,"available_bytes")) bit = 32;
         else if (!strcmp(key,"wsl_version")) bit = 64;
-        else return false;
-        if (seen & bit) return false;
+        else return "unknown snapshot field";
+        if (seen & bit) return "duplicate snapshot field";
         seen |= bit;
         if (bit == 2) {
             size_t len = strlen(value);
-            if (!len || len >= sizeof sample.session) return false;
+            if (!len || len >= sizeof sample.session) return "invalid session length";
             for (size_t i=0;i<len;++i)
                 if (!((value[i]>='a'&&value[i]<='z') || (value[i]>='A'&&value[i]<='Z') ||
-                      (value[i]>='0'&&value[i]<='9') || value[i]=='-')) return false;
+                      (value[i]>='0'&&value[i]<='9') || value[i]=='-')) return "invalid session character";
             memcpy(sample.session,value,len+1);
         } else {
-            if (!mm_parse_u64(value,&n)) return false;
-            if (bit == 1 && n != 1) return false;
+            if (!mm_parse_u64(value,&n)) return "invalid unsigned integer";
+            if (bit == 1 && n != 1) return "unsupported snapshot format";
             if (bit == 4) sample.sequence = n;
             if (bit == 8) sample.sampled_at = n;
             if (bit == 16) sample.memory.total = n;
             if (bit == 32) sample.memory.available = n;
             if (bit == 64) {
-                if (n != 1 && n != 2) return false;
+                if (n != 1 && n != 2) return "unsupported version field";
                 sample.wsl_version = (unsigned)n;
             }
         }
     }
-    if (seen != 127 || !sample.sequence || !sample.sampled_at || !mm_memory_valid(sample.memory)) return false;
+    if (seen != 127) return "missing required snapshot fields";
+    if (!sample.sequence || !sample.sampled_at) return "zero sequence or timestamp";
+    if (!mm_memory_valid(sample.memory)) return "invalid memory counters";
     *out = sample;
-    return true;
+    return NULL;
 }
 void mm_reset(mm_tracker *t) { memset(t,0,sizeof *t); t->status = MM_WAITING; }
 void mm_expire(mm_tracker *t, uint64_t now) {

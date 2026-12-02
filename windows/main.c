@@ -7,10 +7,10 @@
 #include <string.h>
 #include <wchar.h>
 #include "metrics.h"
+#include "diagnostics.h"
 #include "resource.h"
 #include "version.h"
 
-#define WM_SAMPLE (WM_APP + 1)
 #define ID_EXIT 100
 #define ID_ABOUT 101
 #define ID_THEME_DARK 102
@@ -23,13 +23,14 @@ enum discovery { DISC_UNKNOWN, DISC_RUNNING, DISC_STOPPED, DISC_ABSENT, DISC_WSL
 enum { FIELD_COUNT=3, VALUE_CAP=24 };
 typedef struct {
     wchar_t values[FIELD_COUNT][VALUE_CAP]; /* Used, total, percent; each has one decimal. */
-    wchar_t status[128];                    /* Nonempty for an unavailable sample. */
+    bool valid;  /* Retain last numeric widths when drawing placeholders. */
 } panel_row;
 typedef struct {
     int row_height, digit_width, point_width, field_width[FIELD_COUNT], suffix_width[FIELD_COUNT];
-    int text_x, first_y, row_step, client_width, client_height;
+    int gap, text_x, first_y, row_step, client_width, client_height;
 } panel_layout;
-static const wchar_t *const suffixes[FIELD_COUNT]={L" / ",L" G  ",L"%"};
+static const wchar_t *const suffixes[FIELD_COUNT]={L" / ",L" G",L"%"};
+typedef struct { HDC dc; HBITMAP bitmap; HGDIOBJ original; uint32_t *pixels; int width,height; } surface;
 typedef struct {
     CRITICAL_SECTION lock;
     HWND window;
@@ -38,7 +39,8 @@ typedef struct {
     bool windows_ok;
     uint64_t windows_at, file_started;
     mm_tracker tracker;
-    enum discovery discovery;
+    surface frame;
+    struct { int left[10], right_g, right_percent, right_dash, icon_size; } ink;
     bool lease_failed;
     LONG generation;
     bool duplicate;
@@ -56,45 +58,92 @@ typedef struct {
     HFONT font;
     UINT dpi;
     panel_row rows[2];
-    DWORD startup;
+    bool has_title;
 } app_state;
 static app_state app;
 
 static bool join_path(wchar_t *out, const wchar_t *dir, const wchar_t *name) {
     return swprintf(out,PATH_CAP,L"%ls\\%ls",dir,name) > 0;
 }
-static void publish(void) { PostMessageW(app.window,WM_SAMPLE,0,0); }
 static DWORD WINAPI windows_worker(void *unused) {
     (void)unused;
+    diagnostic_state diagnostic={0};
     do {
-        MEMORYSTATUSEX m = {0}; m.dwLength = sizeof m;
-        BOOL valid = GlobalMemoryStatusEx(&m);
-        mm_memory sample = {m.ullTotalPhys,m.ullAvailPhys};
+        LONG generation=InterlockedCompareExchange(&app.generation,0,0);
+        MEMORYSTATUSEX m={0}; m.dwLength=sizeof m;
+        BOOL ok=GlobalMemoryStatusEx(&m);
+        DWORD error=ok?ERROR_SUCCESS:GetLastError();
+        mm_memory sample={m.ullTotalPhys,m.ullAvailPhys};
+        bool valid=ok && mm_memory_valid(sample);
+        diagnose(&diagnostic,"Windows",!ok?"GlobalMemoryStatusEx failed":!valid?"invalid physical memory counters":NULL,
+                 error,"total=%llu available=%llu",sample.total,sample.available);
         EnterCriticalSection(&app.lock);
-        app.windows_ok = valid && mm_memory_valid(sample);
-        if (app.windows_ok) { app.windows=sample; app.windows_at=GetTickCount64(); }
+        if (generation==InterlockedCompareExchange(&app.generation,0,0)) {
+            app.windows_ok=valid;
+            if (valid) { app.windows=sample; app.windows_at=GetTickCount64(); }
+        }
         LeaveCriticalSection(&app.lock);
-        publish();
-    } while (WaitForSingleObject(app.stop,1000) == WAIT_TIMEOUT);
+    } while (WaitForSingleObject(app.stop,MM_PERIOD_MS)==WAIT_TIMEOUT);
     return 0;
 }
-static bool write_lease(uint64_t sequence) {
+static DWORD write_lease(uint64_t sequence) {
     char text[128];
-    int length = snprintf(text,sizeof text,"%s %llu\n",app.lease_token,(unsigned long long)sequence);
-    HANDLE file = CreateFileW(app.lease_tmp,GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
-                              NULL,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,NULL);
-    if (file == INVALID_HANDLE_VALUE) return false;
+    int length=snprintf(text,sizeof text,"%s %llu\n",app.lease_token,sequence);
+    HANDLE file=CreateFileW(app.lease_tmp,GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+                            NULL,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,NULL);
+    if (file==INVALID_HANDLE_VALUE) return GetLastError();
     DWORD written=0;
-    BOOL ok = WriteFile(file,text,(DWORD)length,&written,NULL);
+    DWORD error=WriteFile(file,text,(DWORD)length,&written,NULL)?ERROR_SUCCESS:GetLastError();
     CloseHandle(file);
-    if (!ok || written != (DWORD)length) { DeleteFileW(app.lease_tmp); return false; }
-    if (!MoveFileExW(app.lease_tmp,app.lease,MOVEFILE_REPLACE_EXISTING)) { DeleteFileW(app.lease_tmp); return false; }
-    return true;
+    if (!error && written!=(DWORD)length) error=ERROR_WRITE_FAULT;
+    if (!error && !MoveFileExW(app.lease_tmp,app.lease,MOVEFILE_REPLACE_EXISTING)) error=GetLastError();
+    if (error) DeleteFileW(app.lease_tmp);
+    return error;
+}
+static void read_snapshot(mm_tracker *tracker,diagnostic_state *diagnostic) {
+    const char *reason=NULL;
+    DWORD error=0,bytes=0;
+    LARGE_INTEGER size={0};
+    mm_snapshot sample={0};
+    HANDLE file=CreateFileW(app.snapshot,GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+                            NULL,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,NULL);
+    if (file==INVALID_HANDLE_VALUE) {
+        error=GetLastError();
+        reason="cannot open wsl.snapshot";
+        tracker->status=MM_READ_ERROR;
+    } else {
+        char text[MM_MAX_SNAPSHOT+1];
+        if (!GetFileSizeEx(file,&size)) {
+            error=GetLastError(); reason="GetFileSizeEx failed"; tracker->status=MM_READ_ERROR;
+        } else if (size.QuadPart<=0 || size.QuadPart>MM_MAX_SNAPSHOT) {
+            reason="snapshot size out of range"; tracker->status=MM_INVALID;
+        } else if (!ReadFile(file,text,sizeof text,&bytes,NULL)) {
+            error=GetLastError(); reason="ReadFile failed"; tracker->status=MM_READ_ERROR;
+        } else if ((reason=mm_snapshot_error(text,bytes,&sample))!=NULL) {
+            tracker->status=MM_INVALID;
+        } else {
+            mm_observe(tracker,&sample,GetTickCount64());
+            switch (tracker->status) {
+            case MM_INVALID: reason="sequence regressed or content changed without advancing"; break;
+            case MM_UNSUPPORTED: reason="WSL version unsupported"; break;
+            case MM_WAITING: reason="waiting for next sequence"; break;
+            case MM_STALE: reason="stale sequence"; break;
+            case MM_READ_ERROR: reason="waiting for next sequence after read failure"; break;
+            default: break;
+            }
+        }
+        CloseHandle(file);
+    }
+    diagnose(diagnostic,"WSL snapshot",reason,error,
+             "file=wsl.snapshot size=%lld bytes_read=%lu sequence=%llu last_sequence=%llu age_ms=%llu",
+             size.QuadPart,bytes,sample.sequence,tracker->sample.sequence,
+             tracker->baseline?GetTickCount64()-tracker->observed_at:0);
 }
 static DWORD WINAPI file_worker(void *unused) {
     (void)unused;
     mm_tracker tracker; mm_reset(&tracker);
     LONG generation=InterlockedCompareExchange(&app.generation,0,0);
+    diagnostic_state lease_diag={0},snapshot_diag={0};
     uint64_t lease_number=0, next_lease=0;
     do {
         LONG current = InterlockedCompareExchange(&app.generation,0,0);
@@ -102,49 +151,33 @@ static DWORD WINAPI file_worker(void *unused) {
         uint64_t now=GetTickCount64();
         EnterCriticalSection(&app.lock); app.file_started=now; LeaveCriticalSection(&app.lock);
         if (now >= next_lease) {
-            bool ok=write_lease(++lease_number);
-            EnterCriticalSection(&app.lock); app.lease_failed=!ok; LeaveCriticalSection(&app.lock);
+            DWORD error=write_lease(++lease_number);
+            diagnose(&lease_diag,"WSL lease",error?"failed to publish viewer.lease":NULL,error,
+                     "sequence=%llu",lease_number);
+            EnterCriticalSection(&app.lock); app.lease_failed=error!=0; LeaveCriticalSection(&app.lock);
             next_lease=now+5000;
         }
-        HANDLE file=CreateFileW(app.snapshot,GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
-                                NULL,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,NULL);
-        if (file == INVALID_HANDLE_VALUE) {
-            DWORD error=GetLastError();
-            if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) {
-                if (tracker.baseline) tracker.status=MM_STALE;
-            } else tracker.status=MM_READ_ERROR;
-        } else {
-            char text[MM_MAX_SNAPSHOT+1]; DWORD bytes=0; LARGE_INTEGER size;
-            if (!GetFileSizeEx(file,&size) || size.QuadPart > MM_MAX_SNAPSHOT || size.QuadPart <= 0) {
-                tracker.status=MM_INVALID;
-            } else if (!ReadFile(file,text,sizeof text,&bytes,NULL)) {
-                tracker.status=MM_READ_ERROR;
-            } else {
-                mm_snapshot sample;
-                if (mm_parse_snapshot(text,bytes,&sample)) mm_observe(&tracker,&sample,GetTickCount64());
-                else tracker.status=MM_INVALID;
-            }
-            CloseHandle(file);
-        }
-        if (tracker.status == MM_OK || tracker.status == MM_WAITING) mm_expire(&tracker,GetTickCount64());
+        read_snapshot(&tracker,&snapshot_diag);
         EnterCriticalSection(&app.lock);
         if (generation == InterlockedCompareExchange(&app.generation,0,0)) app.tracker=tracker;
         app.file_started=0;
         LeaveCriticalSection(&app.lock);
-        publish();
-    } while (WaitForSingleObject(app.stop,1000) == WAIT_TIMEOUT);
+    } while (WaitForSingleObject(app.stop,MM_PERIOD_MS) == WAIT_TIMEOUT);
     DeleteFileW(app.lease);
     DeleteFileW(app.lease_tmp);
     return 0;
 }
 
 /* Run only WSL enumeration. No command ever enters or starts a distribution. */
-static int list_wsl(bool running, wchar_t *out, size_t capacity) {
+static int list_wsl(bool running, wchar_t *out, size_t capacity, DWORD *error, DWORD *exit_code) {
     wchar_t exe[MAX_PATH], command[MAX_PATH+100];
     UINT length=GetSystemDirectoryW(exe,MAX_PATH);
-    if (!length || length+9 >= MAX_PATH) return -1;
+    if (!length || length+9 >= MAX_PATH) { *error=length?ERROR_INSUFFICIENT_BUFFER:GetLastError(); return -1; }
     wcscat(exe,L"\\wsl.exe");
-    if (GetFileAttributesW(exe)==INVALID_FILE_ATTRIBUTES) return -2;
+    if (GetFileAttributesW(exe)==INVALID_FILE_ATTRIBUTES) {
+        *error=GetLastError();
+        return *error==ERROR_FILE_NOT_FOUND || *error==ERROR_PATH_NOT_FOUND?-2:-1;
+    }
     swprintf(command,ARRAY_COUNT(command),L"\"%ls\" --list %ls --quiet",exe,running?L"--running":L"");
     SECURITY_ATTRIBUTES sa={sizeof sa,NULL,TRUE};
     HANDLE read_pipe=NULL,write_pipe=NULL,job=NULL,input=NULL;
@@ -163,9 +196,9 @@ static int list_wsl(bool running, wchar_t *out, size_t capacity) {
     startup.wShowWindow=SW_HIDE; startup.hStdOutput=write_pipe; startup.hStdError=write_pipe; startup.hStdInput=input;
     if (!CreateProcessW(exe,command,NULL,NULL,TRUE,CREATE_NO_WINDOW|CREATE_SUSPENDED,NULL,NULL,&startup,&process)) goto done;
     if (!AssignProcessToJobObject(job,process.hProcess)) {
-        TerminateProcess(process.hProcess,1); goto done;
+        *error=GetLastError(); TerminateProcess(process.hProcess,1); goto done;
     }
-    ResumeThread(process.hThread);
+    if (ResumeThread(process.hThread)==(DWORD)-1) goto done;
     CloseHandle(write_pipe); write_pipe=NULL;
     unsigned char bytes[16384]; DWORD used=0;
     uint64_t deadline=GetTickCount64()+2000;
@@ -176,7 +209,7 @@ static int list_wsl(bool running, wchar_t *out, size_t capacity) {
             available=0;
         }
         if (available) {
-            if (available > sizeof bytes-used) goto done;
+            if (available > sizeof bytes-used) { *error=ERROR_BUFFER_OVERFLOW; goto done; }
             if (!ReadFile(read_pipe,bytes+used,available,&received,NULL)) goto done;
             used+=received;
         }
@@ -184,16 +217,17 @@ static int list_wsl(bool running, wchar_t *out, size_t capacity) {
             if (available) continue;
             break;
         }
-        if (GetTickCount64()>=deadline || WaitForSingleObject(app.stop,20)==WAIT_OBJECT_0) goto done;
+        if (GetTickCount64()>=deadline) { *error=ERROR_TIMEOUT; goto done; }
+        if (WaitForSingleObject(app.stop,20)==WAIT_OBJECT_0) { *error=ERROR_CANCELLED; goto done; }
     }
-    DWORD code;
-    if (!GetExitCodeProcess(process.hProcess,&code) || code) goto done;
+    if (!GetExitCodeProcess(process.hProcess,exit_code)) goto done;
+    if (*exit_code) { *error=ERROR_PROCESS_ABORTED; goto done; }
     if (!used) { out[0]=0; result=0; goto done; }
     if ((used>=2 && bytes[0]==0xff && bytes[1]==0xfe) ||
         (used>=2 && used%2==0 && bytes[used-1]==0 && (bytes[used-2]=='\n'||bytes[used-2]=='\r'))) {
         size_t offset=(bytes[0]==0xff&&bytes[1]==0xfe)?2:0;
         size_t count=(used-offset)/2;
-        if ((used-offset)%2 || count>=capacity) goto done;
+        if ((used-offset)%2 || count>=capacity) { *error=ERROR_INVALID_DATA; goto done; }
         for (size_t i=0;i<count;++i) out[i]=(wchar_t)(bytes[offset+i*2] | (bytes[offset+i*2+1]<<8));
         out[count]=0;
     } else {
@@ -203,6 +237,7 @@ static int list_wsl(bool running, wchar_t *out, size_t capacity) {
     }
     result=0;
 done:
+    if (result<0 && !*error) *error=GetLastError();
     if (job) CloseHandle(job);
     if (process.hProcess) { WaitForSingleObject(process.hProcess,1000); CloseHandle(process.hProcess); }
     if (process.hThread) CloseHandle(process.hThread);
@@ -239,22 +274,30 @@ static unsigned distro_version(const wchar_t *name) {
 }
 static DWORD WINAPI discovery_worker(void *unused) {
     (void)unused;
+    diagnostic_state diagnostic={0};
     do {
         EnterCriticalSection(&app.lock); bool healthy=app.tracker.status==MM_OK; LeaveCriticalSection(&app.lock);
         if (!healthy) {
             wchar_t names[8192];
             enum discovery state=DISC_UNKNOWN;
-            int listed=list_wsl(false,names,ARRAY_COUNT(names));
+            DWORD error=0,exit_code=0;
+            bool running_list=false;
+            int listed=list_wsl(false,names,ARRAY_COUNT(names),&error,&exit_code);
             if (listed==-2 || (listed==0 && !*names)) state=DISC_ABSENT;
             else if (listed==0) {
                 if (!*app.distro) state=DISC_NO_SELECTION;
                 else if (!contains_name(names,app.distro)) state=DISC_ABSENT;
                 else if (distro_version(app.distro)==1) state=DISC_WSL1;
-                else if (list_wsl(true,names,ARRAY_COUNT(names))==0)
-                    state=contains_name(names,app.distro)?DISC_RUNNING:DISC_STOPPED;
+                else {
+                    running_list=true;
+                    if (list_wsl(true,names,ARRAY_COUNT(names),&error,&exit_code)==0)
+                        state=contains_name(names,app.distro)?DISC_RUNNING:DISC_STOPPED;
+                }
             }
-            EnterCriticalSection(&app.lock); app.discovery=state; LeaveCriticalSection(&app.lock);
-            publish();
+            const char *const states[]={"could not determine WSL state",NULL,"distribution stopped",
+                                         "WSL or distribution not registered","WSL 1 unsupported","no distribution selected"};
+            diagnose(&diagnostic,"WSL discovery",states[state],error,"wsl.exe --list%s --quiet exit_code=%lu",
+                     running_list?" --running":"",exit_code);
         }
     } while (WaitForSingleObject(app.stop,30000)==WAIT_TIMEOUT);
     return 0;
@@ -303,17 +346,81 @@ static bool update_theme_colors(void) {
     return true;
 }
 static void set_metrics(panel_row *row,mm_memory m) {
+    row->valid=true;
     swprintf(row->values[0],VALUE_CAP,L"%.1f",(double)(m.total-m.available)/1073741824.0);
     swprintf(row->values[1],VALUE_CAP,L"%.1f",(double)m.total/1073741824.0);
     swprintf(row->values[2],VALUE_CAP,L"%.1f",mm_percent(m));
 }
 static void describe_row(const panel_row *row,wchar_t *text,size_t count) {
-    if (row->status[0]) swprintf(text,count,L"%ls",row->status);
+    if (!row->valid) swprintf(text,count,L"- / - -");
     else swprintf(text,count,L"%4ls / %4ls G  %4ls%%",row->values[0],row->values[1],row->values[2]);
 }
 static int text_width(HDC dc,const wchar_t *text) {
     SIZE size={0};
     return GetTextExtentPoint32W(dc,text,(int)wcslen(text),&size)?size.cx:0;
+}
+static void release_surface(surface *s) {
+    if (s->original) SelectObject(s->dc,s->original);
+    if (s->bitmap) DeleteObject(s->bitmap);
+    if (s->dc) DeleteDC(s->dc);
+    *s=(surface){0};
+}
+static bool size_surface(surface *s,HDC target,int width,int height) {
+    if (s->width==width && s->height==height && s->dc) return true;
+    if (width<=0 || height<=0) return false;
+    BITMAPINFO info={0};
+    info.bmiHeader.biSize=sizeof(info.bmiHeader);
+    info.bmiHeader.biWidth=width;
+    info.bmiHeader.biHeight=-height;
+    info.bmiHeader.biPlanes=1;
+    info.bmiHeader.biBitCount=32;
+    surface next={0};
+    next.dc=CreateCompatibleDC(target);
+    if (next.dc) next.bitmap=CreateDIBSection(target,&info,DIB_RGB_COLORS,(void**)&next.pixels,NULL,0);
+    if (next.bitmap) next.original=SelectObject(next.dc,next.bitmap);
+    if (!next.original) { release_surface(&next); return false; }
+    next.width=width; next.height=height;
+    release_surface(s);
+    *s=next;
+    return true;
+}
+/* Measure visible glyph edges once for each font/theme, including ClearType pixels. */
+static void measure_ink(void) {
+    const wchar_t glyphs[]=L"0123456789G%-/";
+    HDC dc=GetDC(app.window);
+    int cell=scale(32),height=scale(40),pad=scale(4),width=cell*(ARRAY_COUNT(glyphs)-1);
+    surface atlas={0};
+    app.ink.icon_size=scale(13);
+    if (dc && size_surface(&atlas,dc,width,height)) {
+        HGDIOBJ font=SelectObject(atlas.dc,app.font);
+        RECT bounds={0,0,width,height};
+        FillRect(atlas.dc,&bounds,app.background_brush);
+        SetBkMode(atlas.dc,TRANSPARENT);
+        SetTextColor(atlas.dc,app.text_color);
+        for (int i=0;glyphs[i];++i) TextOutW(atlas.dc,i*cell+pad,0,&glyphs[i],1);
+        GdiFlush();
+        uint32_t bg=atlas.pixels[0]&0xffffff;
+        int top=height,bottom=-1;
+        for (int i=0;glyphs[i];++i) {
+            int left=cell,right=-1;
+            for (int y=0;y<height;++y) for (int x=0;x<cell;++x) {
+                if ((atlas.pixels[y*width+i*cell+x]&0xffffff)==bg) continue;
+                if (y<top) top=y;
+                if (y>bottom) bottom=y;
+                if (x<left) left=x;
+                if (x>right) right=x;
+            }
+            int end=right-pad+1;
+            if (i<10) app.ink.left[i]=left-pad;
+            else if (glyphs[i]==L'G') app.ink.right_g=end;
+            else if (glyphs[i]==L'%') app.ink.right_percent=end;
+            else if (glyphs[i]==L'-') app.ink.right_dash=end;
+        }
+        if (bottom>=top) app.ink.icon_size=bottom-top+1;
+        SelectObject(atlas.dc,font);
+        release_surface(&atlas);
+    }
+    if (dc) ReleaseDC(app.window,dc);
 }
 static panel_layout measure_layout(HDC dc) {
     panel_layout layout={0};
@@ -322,7 +429,8 @@ static panel_layout measure_layout(HDC dc) {
     layout.first_y=scale(6);
     layout.row_step=layout.row_height+scale(3);
     layout.client_height=2*layout.first_y+layout.row_step+layout.row_height;
-    layout.text_x=scale(6)+scale(13)+scale(5);
+    layout.gap=scale(6);
+    layout.text_x=layout.gap+app.ink.icon_size+layout.gap;
     int digit_widths[10];
     if (GetCharWidth32W(dc,L'0',L'9',digit_widths)) {
         for (int i=0;i<10;++i)
@@ -330,47 +438,45 @@ static panel_layout measure_layout(HDC dc) {
     }
     if (!layout.digit_width) layout.digit_width=text_width(dc,L"0");
     layout.point_width=text_width(dc,L".");
-    int content_width=0, numeric_width=0;
-    bool show_numbers=false;
+    int numeric_width=0;
     for (int field=0;field<FIELD_COUNT;++field) {
         int chars=4; /* Two integer digits, decimal point and one fractional digit. */
         for (int i=0;i<2;++i) {
-            if (app.rows[i].status[0]) continue;
-            show_numbers=true;
             int length=(int)wcslen(app.rows[i].values[field]);
             if (length>chars) chars=length;
         }
         layout.field_width[field]=(chars-1)*layout.digit_width+layout.point_width;
         layout.suffix_width[field]=text_width(dc,suffixes[field]);
+        if (field==1) layout.suffix_width[field]=text_width(dc,L" ")+app.ink.right_g;
+        if (field==2) layout.suffix_width[field]=app.ink.right_percent;
         numeric_width+=layout.field_width[field]+layout.suffix_width[field];
     }
-    if (show_numbers) content_width=numeric_width;
-    for (int i=0;i<2;++i) {
-        int status_width=text_width(dc,app.rows[i].status);
-        if (status_width>content_width) content_width=status_width;
-    }
-    layout.client_width=layout.text_x+content_width+scale(2);
+    layout.client_width=layout.text_x+numeric_width+layout.gap+layout.gap;
     return layout;
 }
 static void draw_row_text(HDC dc,const panel_row *row,const panel_layout *layout,int y) {
     int x=layout->text_x;
-    if (row->status[0]) {
-        RECT rect={x,y,layout->client_width,y+layout->row_height};
-        DrawTextW(dc,row->status,-1,&rect,DT_LEFT|DT_SINGLELINE|DT_NOPREFIX);
-        return;
-    }
     for (int field=0;field<FIELD_COUNT;++field) {
-        const wchar_t *value=row->values[field];
-        int length=(int)wcslen(value), advances[VALUE_CAP];
-        int width=0;
-        for (int i=0;i<length;++i) {
-            advances[i]=value[i]==L'.'?layout->point_width:layout->digit_width;
-            width+=advances[i];
+        int number_end=x+layout->field_width[field];
+        int end=number_end+layout->suffix_width[field];
+        if (row->valid) {
+            const wchar_t *value=row->values[field];
+            int length=(int)wcslen(value), advances[VALUE_CAP],width=0;
+            for (int i=0;i<length;++i) {
+                advances[i]=value[i]==L'.'?layout->point_width:layout->digit_width;
+                width+=advances[i];
+            }
+            /* Align the leading ink in its digit slot, keeping all decimal anchors fixed. */
+            int left=number_end-width, bearing=app.ink.left[value[0]-L'0'];
+            TextOutW(dc,left-bearing,y,value,1);
+            ExtTextOutW(dc,left+advances[0],y,0,NULL,value+1,length-1,advances+1);
+            TextOutW(dc,number_end,y,suffixes[field],(int)wcslen(suffixes[field]));
+        } else {
+            int right=field==0?number_end:end;
+            TextOutW(dc,right-app.ink.right_dash,y,L"-",1);
+            if (field==0) TextOutW(dc,number_end,y,suffixes[0],3);
         }
-        x+=layout->field_width[field];
-        ExtTextOutW(dc,x-width,y,0,NULL,value,length,advances);
-        TextOutW(dc,x,y,suffixes[field],(int)wcslen(suffixes[field]));
-        x+=layout->suffix_width[field];
+        x=end+(field==1?layout->gap:0);
     }
 }
 static void window_dimensions(int *width,int *height) {
@@ -388,18 +494,9 @@ static void window_dimensions(int *width,int *height) {
 }
 static void paint_panel(HDC target,RECT rect) {
     int width=rect.right,height=rect.bottom;
-    if (width<=0 || height<=0) return;
-    BITMAPINFO info={0};
-    info.bmiHeader.biSize=sizeof(info.bmiHeader);
-    info.bmiHeader.biWidth=width;
-    info.bmiHeader.biHeight=-height;
-    info.bmiHeader.biPlanes=1;
-    info.bmiHeader.biBitCount=32;
-    uint32_t *pixels=NULL;
-    HDC buffer=CreateCompatibleDC(target);
-    HBITMAP bitmap=buffer?CreateDIBSection(target,&info,DIB_RGB_COLORS,(void**)&pixels,NULL,0):NULL;
-    HGDIOBJ old_bitmap=bitmap?SelectObject(buffer,bitmap):NULL;
-    HDC dc=old_bitmap?buffer:target;
+    if (!size_surface(&app.frame,target,width,height)) return;
+    uint32_t *pixels=app.frame.pixels;
+    HDC dc=app.frame.dc;
     HGDIOBJ old_font=SelectObject(dc,app.font);
     panel_layout layout=measure_layout(dc);
     FillRect(dc,&rect,app.background_brush);
@@ -409,69 +506,65 @@ static void paint_panel(HDC target,RECT rect) {
         draw_row_text(dc,&app.rows[i],&layout,layout.first_y+i*layout.row_step);
 
     /* Read the same pixels we will present, after GDI has finished drawing both rows. */
-    if (old_bitmap) GdiFlush();
-    uint32_t background=old_bitmap?(pixels[0]&0xffffff):0;
+    GdiFlush();
+    uint32_t background=pixels[0]&0xffffff;
     for (int i=0;i<2;++i) {
         int y0=layout.first_y+i*layout.row_step, y1=y0+layout.row_height;
         int top=y1, bottom=y0-1;
-        if (old_bitmap) {
-            for (int y=y0;y<y1 && y<height;++y) {
-                for (int x=layout.text_x;x<width;++x) {
-                    if ((pixels[y*width+x]&0xffffff)!=background) {
-                        if (y<top) top=y;
-                        bottom=y;
-                        break;
-                    }
+        for (int y=y0;y<y1 && y<height;++y) {
+            for (int x=layout.text_x;x<width;++x) {
+                if ((pixels[y*width+x]&0xffffff)!=background) {
+                    if (y<top) top=y;
+                    bottom=y;
+                    break;
                 }
             }
         }
         int size=bottom-top+1;
         if (size<=0) { size=scale(13); top=y0+(layout.row_height-size)/2; }
-        DrawIconEx(dc,scale(6),top,app.icons[i],size,size,0,NULL,DI_NORMAL);
+        DrawIconEx(dc,layout.gap,top,app.icons[i],size,size,0,NULL,DI_NORMAL);
     }
-    if (old_bitmap) BitBlt(target,0,0,width,height,buffer,0,0,SRCCOPY);
+    BitBlt(target,0,0,width,height,dc,0,0,SRCCOPY);
     SelectObject(dc,old_font);
-    if (old_bitmap) SelectObject(buffer,old_bitmap);
-    if (bitmap) DeleteObject(bitmap);
-    if (buffer) DeleteDC(buffer);
 }
 static void refresh_text(void) {
-    if (app.dragging) { app.drag_refresh_pending=true; return; }
-    panel_row rows[2]={0};
+    static diagnostic_state win_age={0},file_delay={0},wsl_age={0};
     EnterCriticalSection(&app.lock);
     mm_memory win=app.windows; bool win_ok=app.windows_ok;
     uint64_t win_at=app.windows_at, file_started=app.file_started;
-    mm_tracker t=app.tracker; enum discovery d=app.discovery; bool lease_failed=app.lease_failed;
+    mm_tracker t=app.tracker; bool lease_failed=app.lease_failed;
     LeaveCriticalSection(&app.lock);
     uint64_t now=GetTickCount64();
+    bool overdue=file_started && now-file_started>=2000;
+    if (overdue && app.threads[1]) CancelSynchronousIo(app.threads[1]);
+    diagnose(&file_delay,"WSL I/O",overdue?"file worker timed out":NULL,0,"elapsed_ms=%llu",file_started?now-file_started:0);
+    bool win_stale=win_ok && now-win_at>=MM_STALE_MS;
+    diagnose(&win_age,"Windows freshness",win_stale?"sample expired":NULL,0,"age_ms=%llu",win_at?now-win_at:0);
     if (t.status==MM_OK || t.status==MM_WAITING) mm_expire(&t,now);
-    if (file_started && now-file_started>2000) {
-        if (app.threads[1]) CancelSynchronousIo(app.threads[1]);
-        t.status=MM_READ_ERROR;
-    }
-    bool win_fresh=win_ok && now-win_at<3000;
-    if (win_fresh) set_metrics(&rows[0],win);
-    else wcscpy(rows[0].status,L"— 采样失败或数据过期");
-    if (lease_failed) wcscpy(rows[1].status,L"— 采集文件写入失败");
-    else if (t.status==MM_OK) set_metrics(&rows[1],t.sample.memory);
-    else if (t.status==MM_INVALID) wcscpy(rows[1].status,L"— 快照格式错误");
-    else if (t.status==MM_READ_ERROR) wcscpy(rows[1].status,L"— 文件读取失败或超时");
-    else if (t.status==MM_UNSUPPORTED || d==DISC_WSL1) wcscpy(rows[1].status,L"— WSL 1 不支持");
-    else if (d==DISC_ABSENT) wcscpy(rows[1].status,L"— 未安装或未注册");
-    else if (d==DISC_STOPPED) wcscpy(rows[1].status,L"— 发行版未运行");
-    else if (t.status==MM_STALE) {
-        uint64_t seconds=(now-t.observed_at)/1000;
-        if (seconds>99999) seconds=99999;
-        swprintf(rows[1].status,ARRAY_COUNT(rows[1].status),L"— 数据过期（%llu秒）",(unsigned long long)seconds);
-    } else wcscpy(rows[1].status,L"— 等待采集脚本更新");
-    if (memcmp(rows,app.rows,sizeof rows)!=0) {
+    if (t.status==MM_OK || t.status==MM_STALE)
+        diagnose(&wsl_age,"WSL freshness",t.status==MM_STALE?"sample expired":NULL,0,
+             "last_sequence=%llu age_ms=%llu",t.sample.sequence,t.baseline?now-t.observed_at:0);
+    if (app.dragging) { app.drag_refresh_pending=true; return; }
+    panel_row rows[2];
+    memcpy(rows,app.rows,sizeof rows);
+    rows[0].valid=false; rows[1].valid=false;
+    if (win_ok && !win_stale) set_metrics(&rows[0],win);
+    if (!overdue && !lease_failed && t.status==MM_OK) set_metrics(&rows[1],t.sample.memory);
+    if (!app.has_title || memcmp(rows,app.rows,sizeof rows)!=0) {
+        bool layout_changed=false;
+        for (int field=0;field<FIELD_COUNT;++field) {
+            for (int i=0;i<2;++i) {
+                if (wcslen(rows[i].values[field])!=wcslen(app.rows[i].values[field])) layout_changed=true;
+            }
+        }
+        app.has_title=true;
         memcpy(app.rows,rows,sizeof rows);
         wchar_t lines[2][256];
         for (int i=0;i<2;++i) describe_row(&rows[i],lines[i],ARRAY_COUNT(lines[i]));
         wchar_t title[640];
         swprintf(title,640,L"Memory Monitor %hs | Windows: %ls | WSL: %ls",MM_VERSION,lines[0],lines[1]);
         SetWindowTextW(app.window,title);
-        resize_window_to_layout(app.window);
+        if (layout_changed) resize_window_to_layout(app.window);
         InvalidateRect(app.window,NULL,FALSE);
     }
 }
@@ -525,6 +618,8 @@ static void apply_theme(HWND window,bool dark) {
     if (app.background_brush) DeleteObject(app.background_brush);
     app.background_brush=fresh;
     app.text_color=dark?RGB(241,243,244):RGB(32,33,36);
+    measure_ink();
+    resize_window_to_layout(window);
     save_ui_settings();
     InvalidateRect(window,NULL,FALSE);
 }
@@ -540,6 +635,7 @@ static void apply_ui_scale(HWND window,int value) {
         update_icons();
         return;
     }
+    measure_ink();
     resize_window_to_layout(window);
     save_ui_settings();
 }
@@ -569,7 +665,7 @@ static void handle_menu_command(HWND window,UINT command) {
     if (command==ID_EXIT) { PostMessageW(window,WM_CLOSE,0,0); return; }
     if (command==ID_ABOUT) {
         MessageBoxW(window,
-            L"显示：已用 / 总量 G · 百分比\n左键拖动；右键可切换亮暗主题和窗口大小，滚轮也可调节大小。\n\nWSL 脚本每 5 秒发布快照，15 秒未更新即过期。\n关闭窗口后采集脚本自动退出。\n再次启动采集请从已运行的 WSL 执行 scripts/start.sh。\n\n预览版：未注册服务或开机启动。",
+            L"显示：已用 / 总量 G · 百分比\n左键拖动；右键可切换亮暗主题和窗口大小，滚轮也可调节大小。\n\n两行数据每秒一起刷新，3 秒未更新即过期。异常显示 - / - -，详情见 data 下的 viewer.log 和 collector.log。\n关闭窗口后采集脚本自动退出。\n再次启动采集请从已运行的 WSL 执行 scripts/start.sh。\n\n预览版：未注册服务或开机启动。",
             L"内存监控悬浮窗",MB_OK);
         return;
     }
@@ -622,7 +718,7 @@ static void show_context_menu(HWND window,POINT point) {
 static LRESULT CALLBACK window_proc(HWND window, UINT msg, WPARAM w, LPARAM l) {
     switch(msg) {
     case WM_CREATE: app.window=window; return 0;
-    case WM_SAMPLE: case WM_TIMER: refresh_text(); return 0;
+    case WM_TIMER: refresh_text(); return 0;
     case WM_PAINT: {
         PAINTSTRUCT ps; HDC dc=BeginPaint(window,&ps);
         RECT rect; GetClientRect(window,&rect);
@@ -669,7 +765,7 @@ static LRESULT CALLBACK window_proc(HWND window, UINT msg, WPARAM w, LPARAM l) {
     case WM_EXITSIZEMOVE: finish_drag_move(window); return 0;
     case WM_DISPLAYCHANGE: keep_visible(window); return 0;
     case WM_DPICHANGED: {
-        app.dpi=HIWORD(w); update_font(); update_icons(); RECT *r=(RECT*)l;
+        app.dpi=HIWORD(w); update_font(); update_icons(); measure_ink(); RECT *r=(RECT*)l;
         int width,height; window_dimensions(&width,&height);
         SetWindowPos(window,HWND_TOPMOST,r->left,r->top,width,height,SWP_NOACTIVATE);
         keep_visible(window); save_position(window); InvalidateRect(window,NULL,FALSE); return 0;
@@ -679,7 +775,7 @@ static LRESULT CALLBACK window_proc(HWND window, UINT msg, WPARAM w, LPARAM l) {
     case WM_POWERBROADCAST:
         if (w==PBT_APMRESUMEAUTOMATIC || w==PBT_APMRESUMESUSPEND || w==PBT_APMSUSPEND) {
             InterlockedIncrement(&app.generation);
-            EnterCriticalSection(&app.lock); mm_reset(&app.tracker); app.windows_ok=false; app.discovery=DISC_UNKNOWN; LeaveCriticalSection(&app.lock);
+            EnterCriticalSection(&app.lock); mm_reset(&app.tracker); app.windows_ok=false; LeaveCriticalSection(&app.lock);
             if (app.threads[1]) CancelSynchronousIo(app.threads[1]);
             refresh_text();
         }
@@ -755,20 +851,20 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE previous,LPWSTR command,int sho
     WNDCLASSW wc={0}; wc.lpfnWndProc=window_proc; wc.hInstance=instance;
     wc.hCursor=LoadCursorW(NULL,IDC_ARROW); wc.lpszClassName=L"MemoryMonitorWindow";
     if (!RegisterClassW(&wc)) return 1;
+    measure_ink();
     RECT work; SystemParametersInfoW(SPI_GETWORKAREA,0,&work,0);
-    wcscpy(app.rows[0].status,L"— 等待采样");
-    wcscpy(app.rows[1].status,L"— 等待采集脚本更新");
     int width,height; window_dimensions(&width,&height);
     int x=(int)GetPrivateProfileIntW(L"window",L"x",work.right-width-scale(20),app.config);
     int y=(int)GetPrivateProfileIntW(L"window",L"y",work.top+scale(30),app.config);
     HWND window=CreateWindowExW(WS_EX_TOPMOST|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,wc.lpszClassName,L"Memory Monitor",
                                 WS_POPUP|WS_BORDER,x,y,width,height,NULL,NULL,instance,NULL);
     if (!window) return 1;
-    app.dpi=GetDpiForWindow(window); update_font(); update_icons();
+    app.dpi=GetDpiForWindow(window); update_font(); update_icons(); measure_ink();
     RECT initial; GetWindowRect(window,&initial); window_dimensions(&width,&height);
     SetWindowPos(window,HWND_TOPMOST,initial.left,initial.top,width,height,SWP_NOACTIVATE);
+    if (!diagnostics_start(app.data_dir)) return 1;
     keep_visible(window); refresh_text();
-    ShowWindow(window,SW_SHOWNOACTIVATE); UpdateWindow(window); SetTimer(window,1,1000,NULL);
+    ShowWindow(window,SW_SHOWNOACTIVATE); UpdateWindow(window); if (!SetTimer(window,1,MM_PERIOD_MS,NULL)) PostMessageW(window,WM_CLOSE,0,0);
     app.threads[0]=CreateThread(NULL,0,windows_worker,NULL,0,NULL);
     app.threads[1]=CreateThread(NULL,0,file_worker,NULL,0,NULL);
     app.threads[2]=CreateThread(NULL,0,discovery_worker,NULL,0,NULL);
@@ -783,6 +879,8 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE previous,LPWSTR command,int sho
     /* A broken local filesystem cannot strand the UI. Process exit closes any remaining handles;
        the Linux collector also stops when its lease ceases to advance. Never kill a WSL instance. */
     if (!clean) ExitProcess(2);
+    release_surface(&app.frame);
+    diagnostics_stop();
     CloseHandle(app.stop); ReleaseMutex(app.mutex); CloseHandle(app.mutex);
     if (app.font) DeleteObject(app.font);
     for (size_t i=0;i<ARRAY_COUNT(app.icons);++i) if (app.icons[i]) DestroyIcon(app.icons[i]);

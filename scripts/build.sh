@@ -13,7 +13,7 @@ printf '#define MM_VERSION "%s"\n#define MM_VERSION_NUM %s,%s,%s,0\n' \
     "$repo/windows/app.rc" -O coff -o "$build/resource.o"
 "$toolchain/bin/x86_64-w64-mingw32-clang" -std=c17 -Os -Wall -Wextra -Werror \
     -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -I "$build" -I "$repo/core" \
-    "$repo/windows/main.c" "$repo/core/metrics.c" "$build/resource.o" \
+    "$repo/windows/main.c" "$repo/windows/diagnostics.c" "$repo/core/metrics.c" "$build/resource.o" \
     -municode -mwindows -static -Wl,--gc-sections -Wl,--no-insert-timestamp -s \
     -luser32 -lgdi32 -lshell32 -ladvapi32 -lole32 -o "$output/MemoryMonitor.exe"
 mkdir -p "$output/scripts" "$output/wsl" "$output/assets/icons"

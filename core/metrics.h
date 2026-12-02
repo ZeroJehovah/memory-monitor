@@ -5,7 +5,8 @@
 #include <stdint.h>
 
 #define MM_MAX_SNAPSHOT 2048
-#define MM_STALE_MS 15000
+#define MM_PERIOD_MS 1000
+#define MM_STALE_MS (3 * MM_PERIOD_MS)
 typedef struct {
     uint64_t total, available;
 } mm_memory;
@@ -28,7 +29,7 @@ bool mm_memory_valid(mm_memory m);
 double mm_percent(mm_memory m);
 bool mm_parse_u64(const char *s, uint64_t *out);
 bool mm_parse_meminfo(const char *text, size_t length, mm_memory *out);
-bool mm_parse_snapshot(const char *text, size_t length, mm_snapshot *out);
+const char *mm_snapshot_error(const char *text, size_t length, mm_snapshot *out);
 void mm_observe(mm_tracker *t, const mm_snapshot *sample, uint64_t now);
 void mm_expire(mm_tracker *t, uint64_t now);
 void mm_reset(mm_tracker *t);

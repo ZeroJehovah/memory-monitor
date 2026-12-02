@@ -19,12 +19,12 @@ distro64=$(printf %s "$WSL_DISTRO_NAME" | base64 -w0)
 powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass \
     -File "$(wslpath -w "$repo/scripts/launch.ps1")" "$exe64" "$data64" "$distro64"
 setsid --fork bash "$repo/wsl/collector.sh" "$release_dir/data" \
-    > "$release_dir/data/collector.log" 2>&1 < /dev/null
+    >> "$release_dir/data/collector.log" 2>&1 < /dev/null
 sleep 1
 collector_pid=
 if ! read -r collector_pid < "$release_dir/data/collector.pid" || \
    [[ ! $collector_pid =~ ^[0-9]+$ ]] || ! kill -0 "$collector_pid" 2>/dev/null; then
-    cat "$release_dir/data/collector.log" >&2
+    tail -n 12 "$release_dir/data/collector.log" >&2
     exit 1
 fi
 printf 'Collector started (PID %s); its lease ends when the window closes.\n' "$collector_pid"
