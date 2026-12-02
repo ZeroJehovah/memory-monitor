@@ -424,6 +424,16 @@ static void measure_ink(void) {
     }
     if (dc) ReleaseDC(app.window,dc);
 }
+/* Both displays align each numeric column to the wider of the two rows.
+   A missing sample retains the last value's width until fresh data arrives. */
+static int numeric_field_chars(int field) {
+    int width=4; /* Two integer digits, a decimal point and a fractional digit. */
+    for (int row=0;row<2;++row) {
+        int length=(int)wcslen(app.rows[row].values[field]);
+        if (length>width) width=length;
+    }
+    return width;
+}
 static panel_layout measure_layout(HDC dc) {
     panel_layout layout={0};
     TEXTMETRICW metrics={0}; GetTextMetricsW(dc,&metrics);
@@ -442,11 +452,7 @@ static panel_layout measure_layout(HDC dc) {
     layout.point_width=text_width(dc,L".");
     int numeric_width=0;
     for (int field=0;field<FIELD_COUNT;++field) {
-        int chars=4; /* Two integer digits, decimal point and one fractional digit. */
-        for (int i=0;i<2;++i) {
-            int length=(int)wcslen(app.rows[i].values[field]);
-            if (length>chars) chars=length;
-        }
+        int chars=numeric_field_chars(field);
         layout.field_width[field]=(chars-1)*layout.digit_width+layout.point_width;
         layout.suffix_width[field]=text_width(dc,suffixes[field]);
         if (field==1) layout.suffix_width[field]=text_width(dc,L" ")+app.ink.right_g;
@@ -574,14 +580,16 @@ static void refresh_text(void) {
    the system-owned caption without sending a synchronous message to the UI. */
 static void publish_taskbar(void) {
     if (!app.feed) return;
+    const int used=numeric_field_chars(0),total=numeric_field_chars(1),percent=numeric_field_chars(2);
     wchar_t rows[2][128], caption[260], old[260];
     for (int i=0;i<2;++i) {
         const panel_row *r=&app.rows[i];
         if (r->valid)
-            swprintf(rows[i],ARRAY_COUNT(rows[i]),L"%ls/%lsG %ls%%",
-                     r->values[0],r->values[1],r->values[2]);
+            swprintf(rows[i],ARRAY_COUNT(rows[i]),L"%*ls/%*lsG %*ls%%",
+                     used,r->values[0],total,r->values[1],percent,r->values[2]);
         else
-            wcscpy(rows[i],L"-/- -");
+            swprintf(rows[i],ARRAY_COUNT(rows[i]),L"%*ls/%*ls %*ls",
+                     used,L"-",total+1,L"-",percent+1,L"-");
     }
     swprintf(caption,ARRAY_COUNT(caption),L"%ls\n%ls",rows[0],rows[1]);
     GetWindowTextW(app.feed,old,ARRAY_COUNT(old));

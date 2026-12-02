@@ -28,14 +28,26 @@ $tray = Find-Visible 'SystemTrayIcon'
 $overflow = Find-Visible 'OverflowButton'
 if (!$panel -or !$tray) { throw 'The taskbar monitor or notification area is missing' }
 $bounds = $panel.Current.BoundingRectangle
+$columns = $null
+$firstRowBounds = $null
 foreach ($rowId in 'WinRow','WslRow') {
     $row = Find-Visible $rowId
     if (!$row -or !$row.Current.Name.Trim() -or !$bounds.Contains($row.Current.BoundingRectangle)) {
         throw "Missing or clipped row: $rowId"
     }
     $line = $row.Current.Name
-    if ($line -cnotmatch '^(?:[0-9]+\.[0-9]/[0-9]+\.[0-9]G [0-9]+\.[0-9]%|-/- -)$') {
+    if ($line -cnotmatch '^(?: *[0-9]+\.[0-9]/ *[0-9]+\.[0-9]G +[0-9]+\.[0-9]%| *-/ +- +-)$') {
         throw "Unexpected taskbar separators or spacing in $rowId"
+    }
+    $rect = $row.Current.BoundingRectangle
+    if ($firstRowBounds -and ($firstRowBounds.Left -ne $rect.Left -or $firstRowBounds.Right -ne $rect.Right)) {
+        throw 'The two text rows must start and end at the same coordinates'
+    }
+    $firstRowBounds = $rect
+    if ($line.Contains('.')) {
+        $dots = ([regex]::Matches($line, '\.').Index) -join ','
+        if ($null -ne $columns -and $columns -ne $dots) { throw 'Decimal points are not in shared columns' }
+        $columns = $dots
     }
     # The font is monospaced. UIA rounds each transformed edge to physical pixels.
     $digitWidth = $row.Current.BoundingRectangle.Width / $line.Length

@@ -76,8 +76,9 @@ $previousCursor=[Drawing.Point]::new(0,0)
 $previousWindow=[MenuProbe]::GetForegroundWindow()
 $form=New-Object Windows.Forms.Form
 $form.Text='Memory Monitor menu test'
+$form.TopMost=$true  # Keep the outside-click target visible when the taskbar takes focus.
 $form.StartPosition='Manual'
-$form.Bounds=[Drawing.Rectangle]::new([int]$bounds.Left-200,[int]$bounds.Top-250,220,150)
+$form.Bounds=[Drawing.Rectangle]::new([int]$bounds.Left-360,[int]$bounds.Top-250,220,150)
 try {
     $form.Show()
     $form.Activate()
@@ -92,7 +93,11 @@ try {
             $outsideY=$form.Top+90
             $under=WindowAt $outsideX $outsideY
             if ($under -ne $form.Handle -and (ClassOf $under) -notmatch 'Popup|CoreWindow|Xaml') {
-                throw 'Outside-click test target is covered'
+                # A foreground application can cover the form. A left click on
+                # the monitor panel below its flyout is also a safe outside click.
+                $outsideX = [int]($bounds.Left + 2)
+                $outsideY = [int]($bounds.Bottom - 2)
+                if ((WindowAt $outsideX $outsideY) -ne $tray) { throw 'Neither outside-click target is visible' }
             }
             ClickAt $outsideX $outsideY $false
         } else {
