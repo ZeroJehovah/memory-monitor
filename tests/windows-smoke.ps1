@@ -35,6 +35,15 @@ function Panel-Rect {
  [void][MonitorTestNative]::GetWindowRect($viewer.MainWindowHandle,[ref]$rect)
  return $rect
 }
+function Assert-PanelInsideWorkArea([string]$Label) {
+ $rect=Panel-Rect
+ $area=[Windows.Forms.Screen]::FromHandle($viewer.MainWindowHandle).WorkingArea
+ if ($rect.Left -lt $area.Left -or $rect.Top -lt $area.Top -or
+     $rect.Right -gt $area.Right -or $rect.Bottom -gt $area.Bottom) {
+  throw "$Label panel $($rect.Left),$($rect.Top),$($rect.Right),$($rect.Bottom) is outside work area $area"
+ }
+ return $rect
+}
 function Assert-PanelPixelLayout([string]$Label,[int]$SizePercent=100,[switch]$StatusRow,[switch]$Dark,[switch]$EqualGaps,[switch]$SimulatedDpi,[int]$HighRows=-1) {
  $window=$viewer.MainWindowHandle
  $client=New-Object MonitorTestNative+Rect
@@ -205,11 +214,18 @@ function Sample([int]$Sequence,[string]$Session='synthetic',[long]$Available=644
  if (-not [MonitorTestNative]::MoveFileEx($temporary,$target,1)) { throw 'Atomic snapshot replacement failed' }
 }
 try {
- [IO.File]::WriteAllText((Join-Path $directory 'window.ini'),"[thresholds]`r`nwindows_percent=1`r`nwsl_percent=25`r`n")
+ [IO.File]::WriteAllText((Join-Path $directory 'window.ini'),"[window]`r`nx=30000`r`ny=30000`r`ntaskbar=0`r`n[thresholds]`r`nwindows_percent=1`r`nwsl_percent=25`r`n")
  $viewer=Start-Process -FilePath $Exe -ArgumentList ('--data-dir "'+$directory+'"') -PassThru
  Wait-For { $viewer.Refresh(); $viewer.MainWindowHandle-ne 0 }
  Wait-For { Test-Path (Join-Path $directory 'viewer.lease') }
+ $startupRect=Assert-PanelInsideWorkArea 'Startup restoration'
+ $startupConfig=Get-Content (Join-Path $directory 'window.ini') -Raw
+ if ($startupConfig -notmatch "(?m)^x=$($startupRect.Left)\r?$" -or
+     $startupConfig -notmatch "(?m)^y=$($startupRect.Top)\r?$") {
+  throw 'Startup did not persist the corrected on-screen position'
+ }
  $passed.Add('startup and lease')
+ $passed.Add('offscreen saved position corrected and persisted at startup')
  Sample 1
  Start-Sleep -Seconds 2
  if ((Title) -match 'WSL: +2\.0 / +8\.0 G') { throw 'Old first sample was marked live' }
@@ -259,6 +275,7 @@ try {
  $passed.Add('minimum-size layout uses the taskbar width cap')
  $cursor=New-Object MonitorTestNative+Point
  [void][MonitorTestNative]::GetCursorPos([ref]$cursor)
+ [void][MonitorTestNative]::SetWindowPos($viewer.MainWindowHandle,[IntPtr]::Zero,100,100,0,0,0x15)
  $beforeDrag=Panel-Rect
  try {
   [void][MonitorTestNative]::SetCursorPos($beforeDrag.Left+20,$beforeDrag.Top+20)
@@ -343,7 +360,27 @@ try {
  [void][MonitorTestNative]::SetWindowPos($viewer.MainWindowHandle,[IntPtr]::Zero,-30000,-30000,0,0,0x15)
  [void][MonitorTestNative]::SendMessage($viewer.MainWindowHandle,0x7e,[IntPtr]::Zero,[IntPtr]::Zero)
  if ([MonitorTestNative]::MonitorFromWindow($viewer.MainWindowHandle,0)-eq [IntPtr]::Zero) { throw 'Window stayed outside monitors' }
- $passed.Add('offscreen position corrected on display-change message')
+ $displayRect=Assert-PanelInsideWorkArea 'Display-change restoration'
+ $displayConfig=Get-Content (Join-Path $directory 'window.ini') -Raw
+ if ($displayConfig -notmatch "(?m)^x=$($displayRect.Left)\r?$" -or
+     $displayConfig -notmatch "(?m)^y=$($displayRect.Top)\r?$") {
+  throw 'Display-change correction was not persisted'
+ }
+ $passed.Add('offscreen position corrected and persisted on display-change message')
+ [void][MonitorTestNative]::SendMessage($viewer.MainWindowHandle,0x111,[IntPtr]106,[IntPtr]::Zero)
+ if ((Get-Content (Join-Path $directory 'window.ini') -Raw) -notmatch '(?m)^taskbar=1\r?$') {
+  throw 'Taskbar mode was not persisted before the return-to-floating test'
+ }
+ [void][MonitorTestNative]::SetWindowPos($viewer.MainWindowHandle,[IntPtr]::Zero,-30000,-30000,0,0,0x15)
+ [void][MonitorTestNative]::SendMessage($viewer.MainWindowHandle,0x111,[IntPtr]106,[IntPtr]::Zero)
+ $floatingRect=Assert-PanelInsideWorkArea 'Return-to-floating restoration'
+ $floatingConfig=Get-Content (Join-Path $directory 'window.ini') -Raw
+ if ($floatingConfig -notmatch '(?m)^taskbar=0\r?$' -or
+     $floatingConfig -notmatch "(?m)^x=$($floatingRect.Left)\r?$" -or
+     $floatingConfig -notmatch "(?m)^y=$($floatingRect.Top)\r?$") {
+  throw 'Returning to floating mode did not restore and persist the on-screen position'
+ }
+ $passed.Add('offscreen position corrected and persisted when switching back to floating mode')
  $rect=New-Object MonitorTestNative+Rect
  [void][MonitorTestNative]::GetWindowRect($viewer.MainWindowHandle,[ref]$rect)
  $ptr=[Runtime.InteropServices.Marshal]::AllocHGlobal(16)

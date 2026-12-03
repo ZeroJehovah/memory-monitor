@@ -731,9 +731,6 @@ static bool sync_taskbar_mode(void) {
     }
     return shown;
 }
-static void apply_taskbar_mode(void) {
-    sync_taskbar_mode();
-}
 static void keep_visible(HWND window) {
     RECT r; GetWindowRect(window,&r);
     HMONITOR monitor=MonitorFromRect(&r,MONITOR_DEFAULTTONEAREST);
@@ -751,6 +748,13 @@ static void save_position(HWND window) {
     if (!GetWindowRect(window,&r)) return;
     swprintf(text,32,L"%ld",r.left); WritePrivateProfileStringW(L"window",L"x",text,app.config);
     swprintf(text,32,L"%ld",r.top); WritePrivateProfileStringW(L"window",L"y",text,app.config);
+}
+static void apply_taskbar_mode(void) {
+    sync_taskbar_mode();
+    if (!app.prefer_taskbar) {
+        keep_visible(app.window);
+        save_position(app.window);
+    }
 }
 static void save_ui_settings(void) {
     wchar_t text[16];
@@ -927,7 +931,7 @@ static LRESULT CALLBACK window_proc(HWND window, UINT msg, WPARAM w, LPARAM l) {
         return DefWindowProcW(window,msg,w,l);
     case WM_EXITSIZEMOVE: finish_drag_move(window); return 0;
     case WM_DISPLAYCHANGE:
-        if (!app.prefer_taskbar) keep_visible(window);
+        if (!app.prefer_taskbar) { keep_visible(window); save_position(window); }
         sync_taskbar_mode();
         return 0;
     case WM_DPICHANGED: {
@@ -1047,7 +1051,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE previous,LPWSTR command,int sho
     RECT initial; GetWindowRect(window,&initial); window_dimensions(&width,&height);
     SetWindowPos(window,HWND_TOPMOST,initial.left,initial.top,width,height,SWP_NOACTIVATE);
     if (!diagnostics_start(app.data_dir)) return 1;
-    keep_visible(window); refresh_text();
+    keep_visible(window); save_position(window); refresh_text();
     ShowWindow(window,SW_SHOWNOACTIVATE); UpdateWindow(window); if (!SetTimer(window,1,MM_PERIOD_MS,NULL)) PostMessageW(window,WM_CLOSE,0,0);
     apply_taskbar_mode();
     app.threads[0]=CreateThread(NULL,0,windows_worker,NULL,0,NULL);
