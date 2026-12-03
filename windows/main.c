@@ -355,14 +355,18 @@ static int text_width(HDC dc,const wchar_t *text) {
 static int icon_slot_size(const panel_layout *layout) {
     return layout->row_height;
 }
+static int icon_stroke(int logical_size) {
+    int stroke=(logical_size+4)/9;
+    return stroke<1?1:stroke;
+}
 static int windows_coord(int origin,int size,int stroke,int coordinate_tenths) {
     int inset=stroke/2;
     int span=size>stroke?size-stroke:size;
     return origin+inset+MulDiv(span,coordinate_tenths-40,160);
 }
-static void draw_windows_mark(HDC dc,int x,int y,int size,COLORREF color) {
-    int stroke=(size+4)/9;
-    if (stroke<1) stroke=1;
+static void draw_windows_mark_raster(HDC dc,int x,int y,int logical_size,int raster_scale,COLORREF color) {
+    int size=logical_size*raster_scale;
+    int stroke=icon_stroke(logical_size)*raster_scale;
     LOGBRUSH brush={BS_SOLID,color,0};
     HPEN pen=ExtCreatePen(PS_GEOMETRIC|PS_SOLID|PS_ENDCAP_ROUND|PS_JOIN_ROUND,
                           (DWORD)stroke,&brush,0,NULL);
@@ -399,9 +403,9 @@ static int terminal_coord_x(int origin,int size,int coordinate) {
 static int terminal_coord_y(int origin,int size,int coordinate) {
     return origin+MulDiv(size>1?size-1:size,coordinate-7,12);
 }
-static void draw_terminal_mark(HDC dc,int x,int y,int size,COLORREF color) {
-    int stroke=(size+4)/9;
-    if (stroke<1) stroke=1;
+static void draw_terminal_mark_raster(HDC dc,int x,int y,int logical_size,int raster_scale,COLORREF color) {
+    int size=logical_size*raster_scale;
+    int stroke=icon_stroke(logical_size)*raster_scale;
     LOGBRUSH brush={BS_SOLID,color,0};
     HPEN pen=ExtCreatePen(PS_GEOMETRIC|PS_SOLID|PS_ENDCAP_ROUND|PS_JOIN_ROUND,
                           (DWORD)stroke,&brush,0,NULL);
@@ -420,6 +424,41 @@ static void draw_terminal_mark(HDC dc,int x,int y,int size,COLORREF color) {
     Polyline(dc,cursor,(int)ARRAY_COUNT(cursor));
     SelectObject(dc,old);
     DeleteObject(pen);
+}
+/* GDI's Polyline is deliberately non-antialiased. Render each small mark at
+   4x into an opaque background and let HALFTONE produce the same intermediate
+   edge shades that the taskbar's XAML vector path gets at 9px. */
+static void draw_icon_mark_aa(HDC target,int x,int y,int size,COLORREF color,bool terminal) {
+    const int raster_scale=4;
+    if (size<=0) return;
+    BITMAPINFO info={0};
+    info.bmiHeader.biSize=sizeof(info.bmiHeader);
+    info.bmiHeader.biWidth=size*raster_scale;
+    info.bmiHeader.biHeight=-(size*raster_scale);
+    info.bmiHeader.biPlanes=1;
+    info.bmiHeader.biBitCount=32;
+    HDC source=CreateCompatibleDC(target);
+    HBITMAP bitmap=source?CreateDIBSection(target,&info,DIB_RGB_COLORS,NULL,NULL,0):NULL;
+    if (!source || !bitmap) {
+        if (bitmap) DeleteObject(bitmap);
+        if (source) DeleteDC(source);
+        if (terminal) draw_terminal_mark_raster(target,x,y,size,1,color);
+        else draw_windows_mark_raster(target,x,y,size,1,color);
+        return;
+    }
+    HGDIOBJ old=SelectObject(source,bitmap);
+    RECT bounds={0,0,size*raster_scale,size*raster_scale};
+    FillRect(source,&bounds,app.background_brush);
+    if (terminal) draw_terminal_mark_raster(source,0,0,size,raster_scale,color);
+    else draw_windows_mark_raster(source,0,0,size,raster_scale,color);
+    GdiFlush();
+    int old_mode=SetStretchBltMode(target,HALFTONE);
+    SetBrushOrgEx(target,0,0,NULL);
+    StretchBlt(target,x,y,size,size,source,0,0,size*raster_scale,size*raster_scale,SRCCOPY);
+    SetStretchBltMode(target,old_mode);
+    SelectObject(source,old);
+    DeleteObject(bitmap);
+    DeleteDC(source);
 }
 static void release_surface(surface *s) {
     if (s->original) SelectObject(s->dc,s->original);
@@ -607,10 +646,8 @@ static void paint_panel(HDC target,RECT rect) {
         int y=layout.first_y+i*layout.row_step-app.ink.digit_top;
         draw_row_text(dc,&app.rows[i],&layout,y);
         COLORREF color=app.rows[i].high?RGB(219,64,64):app.text_color;
-        if (i==0) draw_windows_mark(dc,layout.edge_gap,layout.first_y+i*layout.row_step,
-                                    icon_slot_size(&layout),color);
-        else draw_terminal_mark(dc,layout.edge_gap,layout.first_y+i*layout.row_step,
-                                icon_slot_size(&layout),color);
+        draw_icon_mark_aa(dc,layout.edge_gap,layout.first_y+i*layout.row_step,
+                          icon_slot_size(&layout),color,i!=0);
     }
     BitBlt(target,0,0,width,height,dc,0,0,SRCCOPY);
     SelectObject(dc,old_font);
@@ -660,6 +697,11 @@ static void refresh_text(void) {
 }
 static void taskbar_command(mm_taskbar_command command,void *context) {
     (void)context;
+    if (command==MM_TASKBAR_READY) {
+        if (app.prefer_taskbar && app.window && IsWindowVisible(app.window))
+            ShowWindow(app.window,SW_HIDE);
+        return;
+    }
     UINT id=command==MM_TASKBAR_FLOAT?ID_TASKBAR:command==MM_TASKBAR_ABOUT?ID_ABOUT:
            command==MM_TASKBAR_EXIT?ID_EXIT:0;
     if (id) PostMessageW(app.window,WM_COMMAND,id,0);

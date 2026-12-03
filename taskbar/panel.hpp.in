@@ -47,6 +47,7 @@ class TaskbarPanel {
     MenuFlyout menu_{nullptr};
     std::array<MenuFlyoutItem::Click_revoker,3> menuClicks_;
     UIElement::RightTapped_revoker rightTap_;
+    FrameworkElement::Loaded_revoker loaded_;
 
     void fit() {
         auto root=panel_.XamlRoot();
@@ -119,7 +120,8 @@ public:
     TaskbarPanel(const TaskbarPanel&)=delete;
     TaskbarPanel& operator=(const TaskbarPanel&)=delete;
 
-    explicit TaskbarPanel(std::function<void(PanelAction)> onAction) {
+    explicit TaskbarPanel(std::function<void(PanelAction)> onAction,
+                          std::function<void()> onLoaded) {
         auto markup=LR"XAML(<Grid xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Width="135" MaxHeight="38"
             Background="Transparent" Visibility="Collapsed" VerticalAlignment="Center" UseLayoutRounding="True">
@@ -168,6 +170,9 @@ public:
         panel_.Name(L"MemoryMonitorPanel");
         Automation::AutomationProperties::SetAutomationId(panel_,L"MemoryMonitorPanel");
         Automation::AutomationProperties::SetName(panel_,L"Memory Monitor");
+        loaded_=panel_.Loaded(winrt::auto_revoke,[onLoaded](auto&&,const RoutedEventArgs&) {
+            if (onLoaded) onLoaded();
+        });
         menu_=MenuFlyout();
         struct Action { const wchar_t* label; const wchar_t* automationId; PanelAction command; };
         constexpr Action actions[]={
@@ -194,6 +199,7 @@ public:
     }
 
     ~TaskbarPanel() {
+        loaded_.revoke();
         rightTap_.revoke();
         for (auto& click : menuClicks_) click.revoke();
         // The owning XAML island can already be closing.

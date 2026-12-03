@@ -273,6 +273,7 @@ try {
     $passed.Add('task buttons and tray content reflow around the injected column')
 
     $foreground=[TaskbarInjectedNative]::GetForegroundWindow()
+    $switchClock=[Diagnostics.Stopwatch]::StartNew()
     $foregroundPid=0
     [void][TaskbarInjectedNative]::GetWindowThreadProcessId($foreground,[ref]$foregroundPid)
     $foregroundProcess=Get-Process -Id $foregroundPid -ErrorAction SilentlyContinue
@@ -280,6 +281,7 @@ try {
     if ($locked) {
         $feed=[TaskbarInjectedNative]::FindClassWindow('MemoryMonitor.TaskbarFeed.3')
         if ($feed -eq [IntPtr]::Zero) { throw 'Taskbar feed window is unavailable' }
+        $switchClock.Restart()
         [void][TaskbarInjectedNative]::PostMessage($feed,0x8020,[IntPtr]106,[IntPtr]::Zero)
     } else {
         $cursor=[Windows.Forms.Cursor]::Position
@@ -296,19 +298,26 @@ try {
         if (-not $floatItem.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern,[ref]$pattern)) {
             throw 'Taskbar menu item does not support Invoke'
         }
+        $switchClock.Restart()
         ([Windows.Automation.InvokePattern]$pattern).Invoke()
         [Windows.Forms.Cursor]::Position=$cursor
     }
+    $floating=Wait-For { [TaskbarInjectedNative]::FindProcessWindow([uint32]$viewer.Id,'MemoryMonitorWindow',$true) } 3 'floating window appears immediately after switching'
+    $switchClock.Stop()
+    if ($switchClock.ElapsedMilliseconds -ge 1000) { throw "Switch to floating window took $($switchClock.ElapsedMilliseconds) ms" }
     [void](Wait-For { -not (Find-Panel) } 12 'taskbar panel removal')
     [void](Wait-For { -not (Explorer-Dll) } 12 'DLL unload after switching to floating window')
-    $floating=Wait-For { [TaskbarInjectedNative]::FindProcessWindow([uint32]$viewer.Id,'MemoryMonitorWindow',$true) } 8 'floating window'
     if ($locked) {
         $passed.Add('lock-screen-safe command channel switches back and unloads the Explorer DLL')
     } else {
         $passed.Add('native taskbar menu switches back and unloads the Explorer DLL')
     }
 
+    $switchClock.Restart()
     [void][TaskbarInjectedNative]::PostMessage($floating,0x0111,[IntPtr]106,[IntPtr]::Zero)
+    [void](Wait-For { -not [TaskbarInjectedNative]::FindProcessWindow([uint32]$viewer.Id,'MemoryMonitorWindow',$true) } 8 'floating window hides after taskbar acknowledgement')
+    $switchClock.Stop()
+    if ($switchClock.ElapsedMilliseconds -ge 1000) { throw "Switch to taskbar took $($switchClock.ElapsedMilliseconds) ms to hide the floating window" }
     $panel=Wait-For { Find-Panel } 12 'taskbar panel after re-enable'
     [void](Wait-For { Explorer-Dll } 5 'DLL reload after re-enable')
     $passed.Add('re-enabling taskbar mode reloads and reinserts the panel')

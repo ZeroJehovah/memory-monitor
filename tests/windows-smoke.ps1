@@ -99,7 +99,7 @@ function Assert-PanelPixelLayout([string]$Label,[int]$SizePercent=100,[switch]$S
    $ink=New-Object bool[] $width
    $tops=New-Object int[] $width
    $bottoms=New-Object int[] $width
-   $redIcon=$false; $redText=$false
+   $redIcon=$false; $redText=$false; $iconEdgeColors=@{}
    $iconTop=$height; $iconBottom=-1; $textTop=$height; $textBottom=-1; $textRight=-1
    for ($y=$start;$y -lt $end;$y++) {
     for ($x=0;$x -lt $width;$x++) {
@@ -108,6 +108,10 @@ function Assert-PanelPixelLayout([string]$Label,[int]$SizePercent=100,[switch]$S
      if ($HighRows -ge 0 -and [Math]::Abs($pixel.R-219) -lt 16 -and
          [Math]::Abs($pixel.G-64) -lt 16 -and [Math]::Abs($pixel.B-64) -lt 16) {
       if ($x -lt $textStart) { $redIcon=$true } else { $redText=$true }
+     }
+     if ($x -lt $textStart) {
+      $foreground=if ($Dark) { [Drawing.Color]::FromArgb(241,243,244) } elseif ($HighRows -ge 0 -and (($HighRows -band (1 -shl $row)) -ne 0)) { [Drawing.Color]::FromArgb(219,64,64) } else { [Drawing.Color]::FromArgb(32,33,36) }
+      if ($pixel.ToArgb() -ne $foreground.ToArgb()) { $iconEdgeColors[$pixel.ToArgb()]=$true }
      }
      if (-not $ink[$x]) { $tops[$x]=$y }
      $bottoms[$x]=$y
@@ -125,6 +129,9 @@ function Assert-PanelPixelLayout([string]$Label,[int]$SizePercent=100,[switch]$S
    $expectedRed=($HighRows -band (1 -shl $row)) -ne 0
    if ($HighRows -ge 0 -and ($redIcon -ne $expectedRed -or $redText -ne $expectedRed)) {
     throw "$Label row $row expected red=$expectedRed, saw icon=$redIcon text=$redText"
+   }
+   if ($iconEdgeColors.Count -lt 2) {
+    throw "$Label row $row has too few intermediate icon shades; the vector mark may be aliased"
    }
    $runs=@([regex]::Matches((-join ($ink | ForEach-Object { if ($_) { '1' } else { '0' } })),'1+'))
    $padding=$runs[0].Index

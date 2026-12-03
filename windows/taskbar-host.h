@@ -9,7 +9,9 @@
 typedef enum {
     MM_TASKBAR_FLOAT = 1,
     MM_TASKBAR_ABOUT,
-    MM_TASKBAR_EXIT
+    MM_TASKBAR_EXIT,
+    /* The Explorer UI has accepted the latest feed caption. */
+    MM_TASKBAR_READY
 } mm_taskbar_command;
 
 typedef struct {

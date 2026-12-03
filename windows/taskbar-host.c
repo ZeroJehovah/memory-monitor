@@ -86,6 +86,10 @@ static LRESULT CALLBACK feed_proc(HWND window, UINT message, WPARAM wparam,
         if (connected) {
             diagnose(&host.ack_diag, "Taskbar host", NULL, 0,
                      "Explorer acknowledged tick=%lu", (unsigned long)wparam);
+            /* The viewer's timer is intentionally coarse. Notify the same UI
+               thread immediately so switching to taskbar mode does not leave
+               the floating window visible for another sampling interval. */
+            post_command(MM_TASKBAR_READY);
         }
         return 0;
     }

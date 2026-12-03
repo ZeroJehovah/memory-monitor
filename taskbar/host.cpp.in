@@ -391,16 +391,18 @@ void AddMemoryPanel(void* param) {
     }
 
     ReleaseOwnedXaml();
-    g_view.emplace([](PanelAction action) {
-        HWND feed = FindFeedWindow();
-        if (!feed) {
-            return;
-        }
-        UINT command = action == PanelAction::Float
-                           ? ID_TASKBAR
-                           : action == PanelAction::About ? ID_ABOUT : ID_EXIT;
-        PostMessageW(feed, TASKBAR_COMMAND, command, 0);
-    });
+    g_view.emplace(
+        [](PanelAction action) {
+            HWND feed = FindFeedWindow();
+            if (!feed) {
+                return;
+            }
+            UINT command = action == PanelAction::Float
+                               ? ID_TASKBAR
+                               : action == PanelAction::About ? ID_ABOUT : ID_EXIT;
+            PostMessageW(feed, TASKBAR_COMMAND, command, 0);
+        },
+        [] { TickPanel(); });
 
     auto panel_element = g_view->element();
     auto children = panel.Children();
