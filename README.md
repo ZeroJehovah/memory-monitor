@@ -1,6 +1,6 @@
 # Memory Monitor / 内存监控悬浮窗
 
-Windows 原生内存监控悬浮窗，以 Windows 徽标和 Ubuntu 徽标标识两行数据，分别显示 Windows 与 WSL 2 内部的「已用 / 总量 G · 百分比」，均保留一位小数。主程序使用 C17 + Win32 + GDI；任务栏模式由随程序分发的 `MemoryMonitorTaskbar.dll` 注入 Explorer，并沿用原生 XAML 布局。运行时不依赖 Windhawk、服务或常驻 helper。
+Windows 原生内存监控悬浮窗，以图标标识两行数据，分别显示 Windows 与 WSL 2 内部的「已用 / 总量 G · 百分比」，均保留一位小数。主程序使用 C17 + Win32 + GDI；任务栏模式由随程序分发的 `MemoryMonitorTaskbar.dll` 注入 Explorer，并沿用原生 XAML 布局。运行时不依赖 Windhawk、服务或常驻 helper。
 
 **当前预览版支持 Windows 悬浮窗和主任务栏两种显示方式。** 实机验证及未完成项见下文；版本唯一来源为 [VERSION](VERSION)。
 
@@ -15,7 +15,7 @@ Windows 原生内存监控悬浮窗，以 Windows 徽标和 Ubuntu 徽标标识�
 
 3. 窗口在观察到第二份连续更新的 WSL 快照后开始显示数值。拖动可移动，右键菜单可退出；位置自动保存。
 
-窗口中 Windows 徽标对应第一行，Ubuntu 徽标对应第二行 WSL/Linux 指标；图标不依赖 WSL 内发行版名称。每行以一位小数显示「已用/总量 G　百分比」，斜杠两侧不加空格。每列至少预留两个整数位，两行的小数点和百分号上下对齐。数值超过两位整数时只加宽对应列。图标左侧、图标与已用列之间、总量单位与百分比列之间、百分比右侧使用同一间距。短数值在自己的列内右对齐。悬浮窗以数字的可见上下边缘对齐图标与符号；任务栏使用原生系统字体绘制符号，保持自然字形和基线。右键菜单可切换亮色/暗色主题和小、标准、大三个尺寸档，滚轮也可调尺寸；设置保存在 `data/window.ini`。拖动时暂停界面数据刷新，松开后显示最新值。素材来源和 MIT 许可见 [`assets/icons/README.md`](assets/icons/README.md)。
+Windows 徽标对应第一行；第二行 WSL/Linux 指标在悬浮窗中用 Ubuntu 徽标、任务栏中用 Tabler `>_` 终端图标标识。图标不依赖 WSL 内发行版名称。每行以一位小数显示「已用/总量 G　百分比」，斜杠两侧不加空格。每列至少预留两个整数位，两行的小数点和百分号上下对齐。数值超过两位整数时只加宽对应列。图标左侧、图标与已用列之间、总量单位与百分比列之间、百分比右侧使用同一间距。短数值在自己的列内右对齐。悬浮窗以数字的可见上下边缘对齐图标与符号；任务栏使用原生系统字体绘制符号，保持自然字形和基线。右键菜单可切换亮色/暗色主题和小、标准、大三个尺寸档，滚轮也可调尺寸；设置保存在 `data/window.ini`。拖动时暂停界面数据刷新，松开后显示最新值。素材来源和 MIT 许可见 [`assets/icons/README.md`](assets/icons/README.md)。
 
 `start.sh` 从当前 WSL 启动 Windows 程序和一个后台采集脚本，不执行启动、停止或重启发行版的命令。没有服务、计划任务或开机启动配置。脚本停止时不会关闭用户 WSL 会话。
 
@@ -33,7 +33,7 @@ Windows 和 WSL 每秒采样一次。窗口每秒取两边最新的有效数据�
 
 任务栏模式不使用 Windhawk 的进程、DLL、helper 或便携目录。`MemoryMonitor.exe` 通过远程内存写入和 `NtCreateThreadEx` 在 `explorer.exe` 中装载自己的 `MemoryMonitorTaskbar.dll`，再调用 DLL 内的启动和停止导出。DLL 在 Explorer 的任务栏 UI 线程上向 `SystemTrayFrameGrid` 插入一列，保留旧模组的实际重排效果：面板最多占 135 个逻辑像素，并按读数宽度收缩，任务按钮和托盘内容分别让出对应空间。
 
-面板、两行读数、高占用红色和 `MenuFlyout` 菜单均位于 Explorer 的 XAML 树中。任务栏使用 Segoe UI 原生数字、斜杠和百分号，Windows 徽标对齐物理像素；宽容量通过选择较小字号适配，不缩放绘制后的整行。主程序退出或切回悬浮窗时会先移除面板和列，再卸载 DLL；主程序异常退出时，Explorer 内的 watchdog 会发现 feed 消失，清理 XAML 后自行卸载。资源管理器重启后，主进程会重新注入并恢复面板；恢复期间自动显示悬浮窗。
+面板、两行读数、高占用红色和 `MenuFlyout` 菜单均位于 Explorer 的 XAML 树中。任务栏使用 Segoe UI 原生数字、斜杠和百分号，Windows 徽标对齐物理像素，WSL 的 Tabler `>_` 使用整数物理像素描边（常见 9px 图标为 1px 描边）；宽容量通过选择较小字号适配，不缩放绘制后的整行。主程序退出或切回悬浮窗时会先移除面板和列，再卸载 DLL；主程序异常退出时，Explorer 内的 watchdog 会发现 feed 消失，清理 XAML 后自行卸载。资源管理器重启后，主进程会重新注入并恢复面板；恢复期间自动显示悬浮窗。
 
 注入后的 DLL 内存会计入 Explorer 的资源口径。`scripts/measure-injected.ps1` 会同时记录主进程、Explorer 基线、注入期间均值和卸载后数值，避免把 Explorer 增量误算成主进程占用。
 

@@ -2,7 +2,7 @@
 // Primary taskbar host adapted from Taskbar Disk Space Label by allelimo,
 // revision 494cecad37227b5dc5cf0e112ee8bd91c350281b, GPL-3.0.
 // Display and viewer communication added by Memory Monitor contributors.
-// Icon paths: Bootstrap Icons, MIT, see assets/icons/LICENSE.
+// Terminal icon: Tabler Icons, MIT, see assets/icons/LICENSE-Tabler.
 #include <windows.h>
 
 #ifdef GetCurrentTime

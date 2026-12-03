@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0
 // Memory Monitor's two-row Windows XAML view. Create, update and destroy it
 // on the owning UI thread. The host chooses its parent and supplies readings.
-// Icon paths: Bootstrap Icons, MIT (assets/icons/LICENSE).
+// Terminal icon: Tabler Icons, MIT (assets/icons/LICENSE-Tabler).
 #ifndef MEMORY_MONITOR_TASKBAR_PANEL_HPP
 #define MEMORY_MONITOR_TASKBAR_PANEL_HPP
 #include <algorithm>
@@ -18,6 +18,7 @@
 #include <winrt/Windows.UI.Xaml.Documents.h>
 #include <winrt/Windows.UI.Xaml.Markup.h>
 #include <winrt/Windows.UI.Xaml.Media.h>
+#include <winrt/Windows.UI.Xaml.Shapes.h>
 
 namespace memory_monitor {
 using namespace winrt::Windows::UI::Xaml;
@@ -88,6 +89,10 @@ class TaskbarPanel {
                 square.Width(tile);
                 square.Height(tile);
             }
+            // Keep the terminal's horizontal stroke on whole physical pixels,
+            // including the common 9-pixel icon and smaller fitted readouts.
+            rows_[1].icon.as<Shapes::Path>().StrokeThickness(
+                std::max(1.0,std::round(height*scale/9.0))/scale);
             // Feed padding is in monospace characters. Measure real columns so
             // the system UI font can retain its natural slash and percent sign.
             int column=0;
@@ -148,7 +153,10 @@ public:
             <Rectangle HorizontalAlignment="Left" VerticalAlignment="Bottom" Fill="{Binding Foreground, ElementName=Used}"/>
             <Rectangle HorizontalAlignment="Right" VerticalAlignment="Bottom" Fill="{Binding Foreground, ElementName=Used}"/>
             </Grid>)XAML",
-            LR"XAML(<Path x:Name="Icon" VerticalAlignment="Bottom" Stretch="Fill" Fill="{Binding Foreground, ElementName=Used}" Data="@UBUNTU_PATH@"/>)XAML"};
+            LR"XAML(<Path x:Name="Icon" VerticalAlignment="Bottom" Stretch="Fill"
+                Stroke="{Binding Foreground, ElementName=Used}" StrokeThickness="1"
+                StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"
+                Data="@TERMINAL_PATH@"/>)XAML"};
         for (int i=0;i<2;++i) {
             std::wstring xml=rowMarkup;
             xml.replace(xml.find(L"@ICON@"),6,icons[i]);
