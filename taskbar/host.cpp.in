@@ -398,7 +398,7 @@ void AddMemoryPanel(void* param) {
         }
         UINT command = action == PanelAction::Float
                            ? ID_TASKBAR
-                           : action == PanelAction::Help ? ID_ABOUT : ID_EXIT;
+                           : action == PanelAction::About ? ID_ABOUT : ID_EXIT;
         PostMessageW(feed, TASKBAR_COMMAND, command, 0);
     });
 

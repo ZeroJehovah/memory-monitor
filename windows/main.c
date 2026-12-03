@@ -23,7 +23,7 @@ typedef struct {
 } panel_row;
 typedef struct {
     int row_height, digit_width, point_width, field_width[FIELD_COUNT], suffix_width[FIELD_COUNT];
-    int gap, text_x, first_y, row_step, client_width, client_height;
+    int edge_gap, icon_gap, percent_gap, text_x, first_y, row_step, client_width, client_height;
 } panel_layout;
 static const wchar_t suffixes[]=L"/G%";
 typedef struct { HDC dc; HBITMAP bitmap; HGDIOBJ original; uint32_t *pixels; int width,height; } surface;
@@ -52,12 +52,11 @@ typedef struct {
     wchar_t data_dir[PATH_CAP], snapshot[PATH_CAP], lease[PATH_CAP], lease_tmp[PATH_CAP];
     wchar_t config[PATH_CAP], distro[256];
     char lease_token[65];
-    HINSTANCE instance;
     unsigned threshold[2];
-    HICON icons[2][2]; /* [row][normal or high] */
     HBRUSH background_brush;
     COLORREF text_color;
     HFONT font;
+    int font_pixels;
     UINT dpi;
     panel_row rows[2];
     bool has_title;
@@ -312,31 +311,23 @@ static int normalize_ui_scale(int value) {
 static int scale(int value) {
     return MulDiv(MulDiv(value,(int)app.dpi,96),app.ui_scale,100);
 }
-static void update_font(void) {
-    HFONT fresh=CreateFontW(-scale(15),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,
+static int dpi_scale(int value) {
+    return MulDiv(value,(int)app.dpi,96);
+}
+static bool set_font_pixels(int pixels) {
+    HFONT fresh=CreateFontW(-dpi_scale(pixels),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,
                             OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
-    if (fresh) { if (app.font) DeleteObject(app.font); app.font=fresh; }
+    if (!fresh) return false;
+    if (app.font) DeleteObject(app.font);
+    app.font=fresh;
+    app.font_pixels=pixels;
+    return true;
+}
+static void update_font(void) {
+    int pixels=app.ui_scale==80?13:app.ui_scale==120?18:15;
+    set_font_pixels(pixels);
 }
 static void resize_window_to_layout(HWND window);
-static bool update_icons(void) {
-    const int resources[2][2]={
-        {app.dark_theme?IDR_WINDOWS_DARK_ICON:IDR_WINDOWS_ICON, IDR_WINDOWS_HIGH_ICON},
-        {app.dark_theme?IDR_UBUNTU_DARK_ICON:IDR_UBUNTU_ICON, IDR_UBUNTU_HIGH_ICON}
-    };
-    HICON fresh[2][2];
-    bool loaded=true;
-    for (int row=0;row<2;++row) for (int high=0;high<2;++high) {
-        fresh[row][high]=(HICON)LoadImageW(app.instance,MAKEINTRESOURCEW(resources[row][high]),
-                                           IMAGE_ICON,scale(15),scale(15),LR_DEFAULTCOLOR);
-        if (!fresh[row][high]) loaded=false;
-    }
-    for (int row=0;row<2;++row) for (int high=0;high<2;++high) {
-        HICON unused=loaded?app.icons[row][high]:fresh[row][high];
-        if (unused) DestroyIcon(unused);
-    }
-    if (loaded) memcpy(app.icons,fresh,sizeof fresh);
-    return loaded;
-}
 static bool update_theme_colors(void) {
     COLORREF color=app.dark_theme?RGB(32,33,36):RGB(255,255,255);
     HBRUSH fresh=CreateSolidBrush(color);
@@ -360,6 +351,51 @@ static void describe_row(const panel_row *row,wchar_t *text,size_t count) {
 static int text_width(HDC dc,const wchar_t *text) {
     SIZE size={0};
     return GetTextExtentPoint32W(dc,text,(int)wcslen(text),&size)?size.cx:0;
+}
+static int icon_slot_size(const panel_layout *layout) {
+    return layout->row_height;
+}
+static void draw_windows_mark(HDC dc,int x,int y,int size,COLORREF color) {
+    int tile=(size-1)/2;
+    if (tile<1) tile=1;
+    HBRUSH brush=CreateSolidBrush(color);
+    if (!brush) return;
+    RECT squares[4]={
+        {x,y,x+tile,y+tile},
+        {x+size-tile,y,x+size,y+tile},
+        {x,y+size-tile,x+tile,y+size},
+        {x+size-tile,y+size-tile,x+size,y+size}
+    };
+    for (size_t i=0;i<ARRAY_COUNT(squares);++i) FillRect(dc,&squares[i],brush);
+    DeleteObject(brush);
+}
+static int terminal_coord_x(int origin,int size,int coordinate) {
+    return origin+MulDiv(size,coordinate-5,14);
+}
+static int terminal_coord_y(int origin,int size,int coordinate) {
+    return origin+MulDiv(size>1?size-1:size,coordinate-7,12);
+}
+static void draw_terminal_mark(HDC dc,int x,int y,int size,COLORREF color) {
+    int stroke=(size+4)/9;
+    if (stroke<1) stroke=1;
+    LOGBRUSH brush={BS_SOLID,color,0};
+    HPEN pen=ExtCreatePen(PS_GEOMETRIC|PS_SOLID|PS_ENDCAP_ROUND|PS_JOIN_ROUND,
+                          (DWORD)stroke,&brush,0,NULL);
+    if (!pen) return;
+    HGDIOBJ old=SelectObject(dc,pen);
+    POINT prompt[]={
+        {terminal_coord_x(x,size,5),terminal_coord_y(y,size,7)},
+        {terminal_coord_x(x,size,10),terminal_coord_y(y,size,12)},
+        {terminal_coord_x(x,size,5),terminal_coord_y(y,size,17)}
+    };
+    POINT cursor[]={
+        {terminal_coord_x(x,size,12),terminal_coord_y(y,size,19)},
+        {terminal_coord_x(x,size,19),terminal_coord_y(y,size,19)}
+    };
+    Polyline(dc,prompt,(int)ARRAY_COUNT(prompt));
+    Polyline(dc,cursor,(int)ARRAY_COUNT(cursor));
+    SelectObject(dc,old);
+    DeleteObject(pen);
 }
 static void release_surface(surface *s) {
     if (s->original) SelectObject(s->dc,s->original);
@@ -448,13 +484,10 @@ static int numeric_field_chars(int field) {
 }
 static panel_layout measure_layout(HDC dc) {
     panel_layout layout={0};
-    TEXTMETRICW metrics={0}; GetTextMetricsW(dc,&metrics);
-    layout.row_height=metrics.tmHeight;
-    layout.first_y=scale(6);
-    layout.row_step=layout.row_height+scale(3);
+    layout.row_height=app.ink.digit_height;
+    layout.first_y=dpi_scale(4);
+    layout.row_step=layout.row_height+dpi_scale(8);
     layout.client_height=2*layout.first_y+layout.row_step+layout.row_height;
-    layout.gap=scale(6);
-    layout.text_x=layout.gap+app.ink.digit_height+layout.gap;
     int digit_widths[10];
     if (GetCharWidth32W(dc,L'0',L'9',digit_widths)) {
         for (int i=0;i<10;++i)
@@ -462,6 +495,10 @@ static panel_layout measure_layout(HDC dc) {
     }
     if (!layout.digit_width) layout.digit_width=text_width(dc,L"0");
     layout.point_width=text_width(dc,L".");
+    layout.edge_gap=layout.digit_width;
+    layout.icon_gap=layout.digit_width;
+    layout.percent_gap=text_width(dc,L" ");
+    layout.text_x=layout.edge_gap+icon_slot_size(&layout)+layout.icon_gap;
     int numeric_width=0;
     for (int field=0;field<FIELD_COUNT;++field) {
         int chars=numeric_field_chars(field);
@@ -469,10 +506,10 @@ static panel_layout measure_layout(HDC dc) {
         RECT ink=app.ink.suffix[field];
         wchar_t glyph[]={suffixes[field],0};
         layout.suffix_width[field]=app.ink.atlas.dc?ink.right-ink.left:text_width(dc,glyph);
-        if (field==1) layout.suffix_width[field]+=text_width(dc,L" ");
         numeric_width+=layout.field_width[field]+layout.suffix_width[field];
     }
-    layout.client_width=layout.text_x+numeric_width+layout.gap+layout.gap;
+    numeric_width+=layout.percent_gap;
+    layout.client_width=layout.text_x+numeric_width+layout.edge_gap;
     return layout;
 }
 static void draw_row_text(HDC dc,const panel_row *row,const panel_layout *layout,int y) {
@@ -497,14 +534,14 @@ static void draw_row_text(HDC dc,const panel_row *row,const panel_layout *layout
         }
         if (row->valid || field==0) {
             RECT ink=app.ink.suffix[field];
-            int left=number_end+(field==1?text_width(dc,L" "):0);
+            int left=number_end;
             if (app.ink.atlas.dc) {
                 StretchBlt(dc,left,y+app.ink.digit_top,ink.right-ink.left,app.ink.digit_height,
                            app.ink.atlas.dc,ink.left,ink.top+row->high*app.ink.color_step,
                            ink.right-ink.left,ink.bottom-ink.top,SRCCOPY);
             } else TextOutW(dc,left,y,&suffixes[field],1);
         }
-        x=end+(field==1?layout->gap:0);
+        x=end+(field==1?layout->percent_gap:0);
     }
 }
 static void window_dimensions(int *width,int *height) {
@@ -516,9 +553,22 @@ static void window_dimensions(int *width,int *height) {
     SelectObject(dc,old_font);
     ReleaseDC(window,dc);
     RECT rect={0,0,layout.client_width,layout.client_height};
-    AdjustWindowRectExForDpi(&rect,WS_POPUP|WS_BORDER,FALSE,WS_EX_TOOLWINDOW,app.dpi);
+    AdjustWindowRectExForDpi(&rect,WS_POPUP,FALSE,WS_EX_TOOLWINDOW,app.dpi);
     *width=rect.right-rect.left;
     *height=rect.bottom-rect.top;
+}
+/* Match the taskbar panel's 13px starting font and 135-DIP width fitting. */
+static void fit_small_font_to_taskbar(void) {
+    if (app.ui_scale!=80 || !app.window) return;
+    const int base_pixels=13;
+    const int max_width=dpi_scale(135);
+    for (int pixels=base_pixels;pixels>=1;--pixels) {
+        if (!set_font_pixels(pixels)) return;
+        measure_ink();
+        int width,height;
+        window_dimensions(&width,&height);
+        if (width<=max_width) return;
+    }
 }
 static void paint_panel(HDC target,RECT rect) {
     int width=rect.right,height=rect.bottom;
@@ -530,10 +580,13 @@ static void paint_panel(HDC target,RECT rect) {
     SetBkMode(dc,TRANSPARENT);
     for (int i=0;i<2;++i) {
         SetTextColor(dc,app.rows[i].high?RGB(219,64,64):app.text_color);
-        int y=layout.first_y+i*layout.row_step;
+        int y=layout.first_y+i*layout.row_step-app.ink.digit_top;
         draw_row_text(dc,&app.rows[i],&layout,y);
-        DrawIconEx(dc,layout.gap,y+app.ink.digit_top,app.icons[i][app.rows[i].high],
-                   app.ink.digit_height,app.ink.digit_height,0,NULL,DI_NORMAL);
+        COLORREF color=app.rows[i].high?RGB(219,64,64):app.text_color;
+        if (i==0) draw_windows_mark(dc,layout.edge_gap,layout.first_y+i*layout.row_step,
+                                    icon_slot_size(&layout),color);
+        else draw_terminal_mark(dc,layout.edge_gap,layout.first_y+i*layout.row_step,
+                                icon_slot_size(&layout),color);
     }
     BitBlt(target,0,0,width,height,dc,0,0,SRCCOPY);
     SelectObject(dc,old_font);
@@ -568,20 +621,22 @@ static void refresh_text(void) {
                 if (wcslen(rows[i].values[field])!=wcslen(app.rows[i].values[field])) layout_changed=true;
             }
         }
+        bool fit_font=layout_changed || !app.has_title;
         app.has_title=true;
         memcpy(app.rows,rows,sizeof rows);
+        if (fit_font) fit_small_font_to_taskbar();
         wchar_t lines[2][256];
         for (int i=0;i<2;++i) describe_row(&rows[i],lines[i],ARRAY_COUNT(lines[i]));
         wchar_t title[640];
         swprintf(title,640,L"Memory Monitor %hs | Windows: %ls | WSL: %ls",MM_VERSION,lines[0],lines[1]);
-        SetWindowTextW(app.window,title);
         if (layout_changed) resize_window_to_layout(app.window);
+        SetWindowTextW(app.window,title);
         InvalidateRect(app.window,NULL,FALSE);
     }
 }
 static void taskbar_command(mm_taskbar_command command,void *context) {
     (void)context;
-    UINT id=command==MM_TASKBAR_FLOAT?ID_TASKBAR:command==MM_TASKBAR_HELP?ID_ABOUT:
+    UINT id=command==MM_TASKBAR_FLOAT?ID_TASKBAR:command==MM_TASKBAR_ABOUT?ID_ABOUT:
            command==MM_TASKBAR_EXIT?ID_EXIT:0;
     if (id) PostMessageW(app.window,WM_COMMAND,id,0);
 }
@@ -653,13 +708,9 @@ static void apply_theme(HWND window,bool dark) {
     bool old_theme=app.dark_theme;
     HBRUSH fresh;
     if (old_theme==dark) return;
-    app.dark_theme=dark;
     fresh=CreateSolidBrush(dark?RGB(32,33,36):RGB(255,255,255));
-    if (!fresh || !update_icons()) {
-        if (fresh) DeleteObject(fresh);
-        app.dark_theme=old_theme;
-        return;
-    }
+    if (!fresh) return;
+    app.dark_theme=dark;
     if (app.background_brush) DeleteObject(app.background_brush);
     app.background_brush=fresh;
     app.text_color=dark?RGB(241,243,244):RGB(32,33,36);
@@ -669,18 +720,12 @@ static void apply_theme(HWND window,bool dark) {
     InvalidateRect(window,NULL,FALSE);
 }
 static void apply_ui_scale(HWND window,int value) {
-    int old_scale=app.ui_scale;
     value=normalize_ui_scale(value);
-    if (old_scale==value) return;
+    if (app.ui_scale==value) return;
     app.ui_scale=value;
     update_font();
-    if (!update_icons()) {
-        app.ui_scale=old_scale;
-        update_font();
-        update_icons();
-        return;
-    }
     measure_ink();
+    fit_small_font_to_taskbar();
     resize_window_to_layout(window);
     save_ui_settings();
 }
@@ -715,9 +760,7 @@ static void handle_menu_command(HWND window,UINT command) {
         return;
     }
     if (command==ID_ABOUT) {
-        MessageBoxW(window,
-            L"显示：已用 / 总量 G · 百分比\n左键拖动；右键可切换亮暗主题和窗口大小，滚轮也可调节大小。\n\n两行数据每秒一起刷新，3 秒未更新即过期。异常显示 - / - -，详情见 data 下的 viewer.log 和 collector.log。\n关闭窗口后采集脚本自动退出。\n再次启动采集请从已运行的 WSL 执行 scripts/start.sh。\n\n预览版：未注册服务或开机启动。",
-            L"内存监控悬浮窗",MB_OK);
+        ShellExecuteW(window,L"open",L"https://github.com/ZeroJehovah/memory-monitor",NULL,NULL,SW_SHOWNORMAL);
         return;
     }
     if (command==ID_THEME_DARK) { apply_theme(window,!app.dark_theme); return; }
@@ -761,7 +804,7 @@ static void show_context_menu(HWND window,POINT point) {
         append_size_menu(menu);
     }
     AppendMenuW(menu,MF_SEPARATOR,0,NULL);
-    AppendMenuW(menu,MF_STRING,ID_ABOUT,L"使用说明");
+    AppendMenuW(menu,MF_STRING,ID_ABOUT,L"关于");
     AppendMenuW(menu,MF_STRING,ID_EXIT,L"退出");
     SetForegroundWindow(window);
     chosen=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON|TPM_WORKAREA,
@@ -822,7 +865,7 @@ static LRESULT CALLBACK window_proc(HWND window, UINT msg, WPARAM w, LPARAM l) {
         sync_taskbar_mode();
         return 0;
     case WM_DPICHANGED: {
-        app.dpi=HIWORD(w); update_font(); update_icons(); measure_ink(); RECT *r=(RECT*)l;
+        app.dpi=HIWORD(w); update_font(); measure_ink(); fit_small_font_to_taskbar(); RECT *r=(RECT*)l;
         int width,height; window_dimensions(&width,&height);
         SetWindowPos(window,HWND_TOPMOST,r->left,r->top,width,height,SWP_NOACTIVATE);
         keep_visible(window); save_position(window); InvalidateRect(window,NULL,FALSE);
@@ -918,9 +961,9 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE previous,LPWSTR command,int sho
     InitializeCriticalSection(&app.lock); mm_reset(&app.tracker);
     app.stop=CreateEventW(NULL,TRUE,FALSE,NULL);
     if (!app.stop) return 1;
-    app.instance=instance; app.dpi=GetDpiForSystem(); update_font();
-    if (!update_theme_colors() || !update_icons()) {
-        MessageBoxW(NULL,L"无法加载悬浮窗主题资源。",L"Memory Monitor",MB_ICONERROR);
+    app.dpi=GetDpiForSystem(); update_font();
+    if (!update_theme_colors()) {
+        MessageBoxW(NULL,L"无法初始化悬浮窗主题。",L"Memory Monitor",MB_ICONERROR);
         return 1;
     }
     WNDCLASSW wc={0}; wc.lpfnWndProc=window_proc; wc.hInstance=instance;
@@ -932,9 +975,9 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE previous,LPWSTR command,int sho
     int x=(int)GetPrivateProfileIntW(L"window",L"x",work.right-width-scale(20),app.config);
     int y=(int)GetPrivateProfileIntW(L"window",L"y",work.top+scale(30),app.config);
     HWND window=CreateWindowExW(WS_EX_TOPMOST|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,wc.lpszClassName,L"Memory Monitor",
-                                WS_POPUP|WS_BORDER,x,y,width,height,NULL,NULL,instance,NULL);
+                                WS_POPUP,x,y,width,height,NULL,NULL,instance,NULL);
     if (!window) return 1;
-    app.dpi=GetDpiForWindow(window); update_font(); update_icons(); measure_ink();
+    app.dpi=GetDpiForWindow(window); update_font(); measure_ink(); fit_small_font_to_taskbar();
     RECT initial; GetWindowRect(window,&initial); window_dimensions(&width,&height);
     SetWindowPos(window,HWND_TOPMOST,initial.left,initial.top,width,height,SWP_NOACTIVATE);
     if (!diagnostics_start(app.data_dir)) return 1;
@@ -960,7 +1003,6 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE previous,LPWSTR command,int sho
     diagnostics_stop();
     CloseHandle(app.stop); ReleaseMutex(app.mutex); CloseHandle(app.mutex);
     if (app.font) DeleteObject(app.font);
-    for (int row=0;row<2;++row) for (int high=0;high<2;++high) DestroyIcon(app.icons[row][high]);
     if (app.background_brush) DeleteObject(app.background_brush);
     DeleteCriticalSection(&app.lock);
     return 0;

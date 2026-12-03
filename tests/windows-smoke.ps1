@@ -28,20 +28,21 @@ $directory=Join-Path ([IO.Path]::GetTempPath()) ('memory-monitor-test-'+[Guid]::
 [void][IO.Directory]::CreateDirectory($directory)
 $viewer=$null
 $passed=New-Object 'System.Collections.Generic.List[string]'
+$script:waitIndex=0
 function Title { $viewer.Refresh(); return $viewer.MainWindowTitle }
 function Panel-Rect {
  $rect=New-Object MonitorTestNative+Rect
  [void][MonitorTestNative]::GetWindowRect($viewer.MainWindowHandle,[ref]$rect)
  return $rect
 }
-function Assert-PanelPixelLayout([string]$Label,[int]$SizePercent=100,[switch]$StatusRow,[switch]$Dark,[switch]$EqualGaps,[int]$HighRows=-1) {
+function Assert-PanelPixelLayout([string]$Label,[int]$SizePercent=100,[switch]$StatusRow,[switch]$Dark,[switch]$EqualGaps,[switch]$SimulatedDpi,[int]$HighRows=-1) {
  $window=$viewer.MainWindowHandle
  $client=New-Object MonitorTestNative+Rect
  [void][MonitorTestNative]::GetClientRect($window,[ref]$client)
  $width=$client.Right; $height=$client.Bottom
  $dpi=[MonitorTestNative]::GetDpiForWindow($window)
  $scale=$dpi/96.0*$SizePercent/100
- $textStart=[int][Math]::Round(22*$scale)
+ $textStart=0
  $bitmap=New-Object Drawing.Bitmap($width,$height)
  $graphics=[Drawing.Graphics]::FromImage($bitmap)
  try {
@@ -55,14 +56,36 @@ function Assert-PanelPixelLayout([string]$Label,[int]$SizePercent=100,[switch]$S
   if ($background -ne $expected.ToArgb()) { throw "$Label background color did not match the theme" }
   # Locate the first separator independently from its y position. The title
   # supplies digit counts; GDI supplies the advances at this font size.
-  $fontPixels=[Math]::Round(15*$scale, [MidpointRounding]::AwayFromZero)
+  $baseFontPixels=if ($SizePercent -eq 80) { 13 } elseif ($SizePercent -eq 120) { 18 } else { 15 }
+  $fontPixels=if ($SimulatedDpi) {
+   [Math]::Round(15*$scale, [MidpointRounding]::AwayFromZero)
+  } else {
+   [Math]::Round($baseFontPixels*$dpi/96.0, [MidpointRounding]::AwayFromZero)
+  }
   $font=New-Object Drawing.Font('Segoe UI',[single]$fontPixels,[Drawing.GraphicsUnit]::Pixel)
   $flags=[Windows.Forms.TextFormatFlags]'NoPadding,SingleLine,NoPrefix'
   try {
    $digit=[Windows.Forms.TextRenderer]::MeasureText($graphics,'0',$font,[Drawing.Size]::Empty,$flags).Width
    $point=[Windows.Forms.TextRenderer]::MeasureText($graphics,'.',$font,[Drawing.Size]::Empty,$flags).Width
+   $space=[Windows.Forms.TextRenderer]::MeasureText($graphics,' ',$font,[Drawing.Size]::Empty,$flags).Width
    $slashAdvance=[Windows.Forms.TextRenderer]::MeasureText($graphics,'/',$font,[Drawing.Size]::Empty,$flags).Width
    $pctAdvance=[Windows.Forms.TextRenderer]::MeasureText($graphics,'%',$font,[Drawing.Size]::Empty,$flags).Width
+   $probe=New-Object Drawing.Bitmap(128,40)
+   $probeGraphics=[Drawing.Graphics]::FromImage($probe)
+   try {
+    $probeGraphics.Clear([Drawing.Color]::White)
+    [void][Windows.Forms.TextRenderer]::DrawText($probeGraphics,'0123456789',$font,[Drawing.Point]::new(0,0),[Drawing.Color]::Black,$flags)
+    $top=$probe.Height; $bottom=-1
+    for ($py=0;$py -lt $probe.Height;$py++) { for ($px=0;$px -lt $probe.Width;$px++) {
+     $pixel=$probe.GetPixel($px,$py)
+     if ($pixel.R -lt 245 -or $pixel.G -lt 245 -or $pixel.B -lt 245) {
+      $top=[Math]::Min($top,$py); $bottom=[Math]::Max($bottom,$py)
+     }
+    } }
+    if ($bottom -lt $top) { throw 'Could not measure the digit ink height' }
+    $iconHeight=$bottom-$top+1
+   } finally { $probeGraphics.Dispose(); $probe.Dispose() }
+   $textStart=2*$digit+$iconHeight
   } finally { $font.Dispose() }
   if (-not $StatusRow) {
    $script:usedChars=4
@@ -135,8 +158,8 @@ function Assert-PanelPixelLayout([string]$Label,[int]$SizePercent=100,[switch]$S
     $groupGaps=@(for ($i=1;$i -lt $runs.Count;$i++) {
      if ($runs[$i].Index -gt $slash -and $i -le $percentEnd) { $gaps[$i-1] }
     })
-    if ($gaps[0] -ne $padding -or ($groupGaps | Measure-Object -Maximum).Maximum -ne $padding) {
-     throw "$Label expected $padding pixel gaps around full numeric groups, saw $gaps"
+    if (-not $groupGaps.Count -or $groupGaps[-1] -ne $space) {
+     throw "$Label expected a $space-pixel G-to-percent gap, saw $gaps"
     }
    }
    if ($StatusRow -and $row -eq 1) {
@@ -154,18 +177,22 @@ function Assert-PanelPixelLayout([string]$Label,[int]$SizePercent=100,[switch]$S
    throw "$Label has misaligned numeric columns"
   }
   $margin=$width-1-[Math]::Max($rows[0].Right,$rows[1].Right)
-  if ([Math]::Abs($margin-6*$scale) -gt 1) {
-   throw "$Label has $margin unused pixels at the right edge"
+  if ([Math]::Abs($margin-$digit) -gt 1) {
+   throw "$Label has $margin unused pixels at the right edge; expected one digit width ($digit)"
   }
  } finally { $graphics.Dispose(); $bitmap.Dispose() }
 }
 function Wait-For([scriptblock]$Condition,[int]$Seconds=10) {
+ $script:waitIndex++
+ $waitId=$script:waitIndex
  $deadline=[DateTime]::UtcNow.AddSeconds($Seconds)
  do { if (& $Condition) { return }; Start-Sleep -Milliseconds 100 } while ([DateTime]::UtcNow-lt $deadline)
- throw ('Timed out. Title: '+(Title))
+ $logPath=Join-Path $directory 'viewer.log'
+ $logTail=if (Test-Path $logPath) { (Get-Content $logPath -Tail 8) -join ' | ' } else { 'no viewer.log' }
+ throw ('Timed out at wait #{0}. Title: {1}; log: {2}' -f $waitId,(Title),$logTail)
 }
-function Sample([int]$Sequence,[string]$Session='synthetic',[long]$Available=6442450944) {
- $text="format=1`nsession=$Session`nsequence=$Sequence`nsampled_at=100`ntotal_bytes=8589934592`navailable_bytes=$Available`nwsl_version=2`n"
+function Sample([int]$Sequence,[string]$Session='synthetic',[long]$Available=6442450944,[long]$Total=8589934592) {
+ $text="format=1`nsession=$Session`nsequence=$Sequence`nsampled_at=100`ntotal_bytes=$Total`navailable_bytes=$Available`nwsl_version=2`n"
  $temporary=Join-Path $directory 'next.tmp'; $target=Join-Path $directory 'wsl.snapshot'
  [IO.File]::WriteAllText($temporary,$text,(New-Object Text.UTF8Encoding($false)))
  if (-not [MonitorTestNative]::MoveFileEx($temporary,$target,1)) { throw 'Atomic snapshot replacement failed' }
@@ -214,6 +241,15 @@ try {
  $wheelNormal=Panel-Rect
  if (($wheelNormal.Right-$wheelNormal.Left)-ne ($normalSize.Right-$normalSize.Left)) { throw 'Reverse wheel delta did not restore the standard size' }
  $passed.Add('mouse wheel size adjustment')
+ [void][MonitorTestNative]::SendMessage($viewer.MainWindowHandle,0x111,[IntPtr]103,[IntPtr]::Zero)
+ $smallWidth=Panel-Rect
+ $minimumDpi=[MonitorTestNative]::GetDpiForWindow($viewer.MainWindowHandle)
+ $minimumMaxWidth=[Math]::Ceiling(135*$minimumDpi/96.0)
+ if (($smallWidth.Right-$smallWidth.Left) -gt $minimumMaxWidth) {
+  throw "The minimum-size readout exceeded the taskbar 135-DIP width cap: width=$($smallWidth.Right-$smallWidth.Left), max=$minimumMaxWidth"
+ }
+ [void][MonitorTestNative]::SendMessage($viewer.MainWindowHandle,0x111,[IntPtr]104,[IntPtr]::Zero)
+ $passed.Add('minimum-size layout uses the taskbar width cap')
  $cursor=New-Object MonitorTestNative+Point
  [void][MonitorTestNative]::GetCursorPos([ref]$cursor)
  $beforeDrag=Panel-Rect
@@ -283,7 +319,7 @@ try {
  Wait-For { (Title) -match 'WSL: +2000\.0 / +8000\.0 G' }
  $afterCapacityGrowth=Panel-Rect
  if (($afterCapacityGrowth.Right-$afterCapacityGrowth.Left)-le ($beforeCapacityGrowth.Right-$beforeCapacityGrowth.Left)) {
-  throw 'Wider memory numbers did not expand the panel'
+  throw "Wider memory numbers did not expand the panel: before=$($beforeCapacityGrowth.Right-$beforeCapacityGrowth.Left) after=$($afterCapacityGrowth.Right-$afterCapacityGrowth.Left), $(Title)"
  }
  Assert-PanelPixelLayout 'Wide capacity' -EqualGaps
  Wait-For { (Title) -match 'WSL: - / - -$' }
@@ -294,7 +330,7 @@ try {
  Wait-For { (Title) -match 'WSL: +2\.0 / +8\.0 G' }
  $restored=Panel-Rect
  if (($restored.Right-$restored.Left) -ne ($beforePercentGrowth.Right-$beforePercentGrowth.Left)) {
-  throw 'The panel did not return to its original width after the large sample'
+  throw "The panel did not return to its original width after the large sample: original=$($beforePercentGrowth.Right-$beforePercentGrowth.Left) restored=$($restored.Right-$restored.Left), $(Title)"
  }
  $passed.Add('window expands and shrinks to fit wider memory values')
  [void][MonitorTestNative]::SetWindowPos($viewer.MainWindowHandle,[IntPtr]::Zero,-30000,-30000,0,0,0x15)
@@ -311,19 +347,29 @@ try {
   [void][MonitorTestNative]::GetWindowRect($viewer.MainWindowHandle,[ref]$rect)
   if (($rect.Right-$rect.Left)-le $beforeDpiWidth -or ($rect.Bottom-$rect.Top)-le $beforeDpiHeight) { throw 'DPI resizing failed' }
  } finally { [Runtime.InteropServices.Marshal]::FreeHGlobal($ptr) }
- Assert-PanelPixelLayout 'Simulated 144 DPI' ([int](14400/$dpi))
+ Assert-PanelPixelLayout 'Simulated 144 DPI' ([int](14400/$dpi)) -SimulatedDpi
  $passed.Add('simulated 150 percent DPI resize and pixel alignment')
  # Both samples still display 25.0% and the same capacities. Only color changes.
  Sample 10 -Available 6442450945
  Wait-For {
   if ((Title) -notmatch 'WSL: +2\.0 / +8\.0 G  +25\.0%') { return $false }
-  try { Assert-PanelPixelLayout 'One byte below threshold' ([int](14400/$dpi)) -HighRows 1; return $true } catch { return $false }
+  try { Assert-PanelPixelLayout 'One byte below threshold' ([int](14400/$dpi)) -SimulatedDpi -HighRows 1; return $true } catch { return $false }
  }
  Sample 11
  Wait-For {
-  try { Assert-PanelPixelLayout 'Exactly at threshold' ([int](14400/$dpi)) -HighRows 3; return $true } catch { return $false }
+  try { Assert-PanelPixelLayout 'Exactly at threshold' ([int](14400/$dpi)) -SimulatedDpi -HighRows 3; return $true } catch { return $false }
  }
  $passed.Add('independent thresholds, red text and icons, and color changes with identical rounded values')
+ [void][MonitorTestNative]::SendMessage($viewer.MainWindowHandle,0x111,[IntPtr]103,[IntPtr]::Zero)
+ Sample 12 -Available 6442450944000 -Total 8589934592000
+ Wait-For { (Title) -match 'WSL: +2000\.0 / +8000\.0 G' }
+ $smallWide=Panel-Rect
+ if (($smallWide.Right-$smallWide.Left) -gt [Math]::Ceiling(135*144/96.0)) {
+  throw 'The minimum-size wide-reading font did not shrink to the taskbar width cap'
+ }
+ Sample 13
+ Wait-For { (Title) -match 'WSL: +2\.0 / +8\.0 G' }
+ $passed.Add('minimum-size font fits wide readings and returns to 13px for compact readings')
  [void][MonitorTestNative]::PostMessage($viewer.MainWindowHandle,0x10,[IntPtr]::Zero,[IntPtr]::Zero)
  if (-not $viewer.WaitForExit(8000) -or $viewer.ExitCode-ne 0) { throw 'Viewer did not exit cleanly' }
  if (Test-Path (Join-Path $directory 'viewer.lease')) { throw 'Lease left behind after exit' }

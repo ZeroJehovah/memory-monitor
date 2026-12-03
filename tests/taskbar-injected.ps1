@@ -244,12 +244,18 @@ try {
     }
     Sample 6
     [void](Wait-For { (Find-PanelChild (Find-Panel) 'WslRow').Current.Name -match '25\.0%' } 8 'restored sample')
-    $restored=Assert-ReadoutLayout 'restored'
-    foreach ($field in $normal.Keys) {
-        if ($restored[$field].Right -ne $normal[$field].Right -or $restored[$field].Width -ne $normal[$field].Width) {
-            throw "Restored sample did not restore the $field column"
-        }
-    }
+    $script:restoredLayout=$null
+    [void](Wait-For {
+        try {
+            $candidate=Assert-ReadoutLayout 'restored'
+            foreach ($field in $normal.Keys) {
+                if ($candidate[$field].Right -ne $normal[$field].Right -or
+                    $candidate[$field].Width -ne $normal[$field].Width) { return $false }
+            }
+            $script:restoredLayout=$candidate
+            return $true
+        } catch { return $false }
+    } 5 'restored taskbar column bounds')
     $passed.Add('native symbols and aligned columns fit normal, 100 percent, wide, stale and restored readings')
 
     $taskbarRoot=[Windows.Automation.AutomationElement]::FromHandle($taskbar)
@@ -281,6 +287,11 @@ try {
         $floatItem=Wait-For {
             Find-Uia ([Windows.Automation.AutomationElement]::RootElement) 'AutomationIdProperty' 'MemoryMonitorFloat'
         } 5 'native taskbar menu'
+        $aboutItem=Find-Uia ([Windows.Automation.AutomationElement]::RootElement) 'AutomationIdProperty' 'MemoryMonitorAbout'
+        if (-not $aboutItem -or $aboutItem.Current.Name -ne '关于') { throw 'Taskbar menu is missing the About item' }
+        if (Find-Uia ([Windows.Automation.AutomationElement]::RootElement) 'AutomationIdProperty' 'MemoryMonitorHelp') {
+            throw 'Taskbar menu still exposes the usage instructions item'
+        }
         $pattern=$null
         if (-not $floatItem.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern,[ref]$pattern)) {
             throw 'Taskbar menu item does not support Invoke'
@@ -330,6 +341,13 @@ try {
     $json=$report|ConvertTo-Json -Depth 5
     if ($ResultPath) { [IO.File]::WriteAllText($ResultPath,$json,[Text.UTF8Encoding]::new($false)) }
     $json
+} catch {
+    $log=Join-Path $data 'viewer.log'
+    if (Test-Path -LiteralPath $log) {
+        Write-Host ("Diagnostic log from {0}:" -f $data)
+        Get-Content -LiteralPath $log -Tail 30 | Write-Host
+    }
+    throw
 } finally {
     if ($crashViewer) {
         $crashViewer.Refresh()

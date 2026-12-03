@@ -8,7 +8,7 @@
 
 typedef enum {
     MM_TASKBAR_FLOAT = 1,
-    MM_TASKBAR_HELP,
+    MM_TASKBAR_ABOUT,
     MM_TASKBAR_EXIT
 } mm_taskbar_command;
 

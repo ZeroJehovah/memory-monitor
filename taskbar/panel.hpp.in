@@ -25,7 +25,7 @@ using namespace winrt::Windows::UI::Xaml;
 using namespace winrt::Windows::UI::Xaml::Controls;
 using namespace winrt::Windows::UI::Xaml::Media;
 
-enum class PanelAction { Float, Help, Exit };
+enum class PanelAction { Float, About, Exit };
 
 class TaskbarPanel {
     Grid panel_{nullptr};
@@ -181,7 +181,7 @@ public:
         struct Action { const wchar_t* label; const wchar_t* automationId; PanelAction command; };
         constexpr Action actions[]={
             {L"切换到悬浮窗",L"MemoryMonitorFloat",PanelAction::Float},
-            {L"使用说明",L"MemoryMonitorHelp",PanelAction::Help},
+            {L"关于",L"MemoryMonitorAbout",PanelAction::About},
             {L"退出",L"MemoryMonitorExit",PanelAction::Exit}
         };
         for (size_t i=0;i<std::size(actions);++i) {

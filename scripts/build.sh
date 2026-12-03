@@ -35,7 +35,8 @@ cp -- "$repo/scripts/start.sh" "$repo/scripts/launch.ps1" "$repo/scripts/measure
     "$repo/scripts/measure-injected.ps1" "$output/scripts/"
 cp -- "$repo/wsl/collector.sh" "$repo/wsl/collector-lib.sh" "$output/wsl/"
 cp -- "$repo/VERSION" "$repo/README.md" "$output/"
-cp -a -- "$repo/assets/icons/." "$output/assets/icons/"
+cp -- "$repo/assets/icons/README.md" "$repo/assets/icons/terminal.svg" \
+    "$repo/assets/icons/LICENSE-Tabler" "$output/assets/icons/"
 cp -- "$repo/taskbar/COPYING" "$output/licenses/GPL-3.0.txt"
 "$toolchain/bin/x86_64-w64-mingw32-objdump" -p "$output/MemoryMonitor.exe" > "$build/pe-imports.txt"
 "$toolchain/bin/x86_64-w64-mingw32-objdump" -p "$output/MemoryMonitorTaskbar.dll" > "$build/taskbar-pe-imports.txt"

@@ -97,7 +97,7 @@ static LRESULT CALLBACK feed_proc(HWND window, UINT message, WPARAM wparam,
         ReleaseSRWLockShared(&host.lock);
         if (connected && (wparam == ID_TASKBAR || wparam == ID_ABOUT || wparam == ID_EXIT)) {
             post_command(wparam == ID_TASKBAR ? MM_TASKBAR_FLOAT :
-                         wparam == ID_ABOUT ? MM_TASKBAR_HELP : MM_TASKBAR_EXIT);
+                         wparam == ID_ABOUT ? MM_TASKBAR_ABOUT : MM_TASKBAR_EXIT);
         }
         return 0;
     }
