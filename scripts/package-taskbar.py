@@ -8,12 +8,15 @@ root = Path(__file__).resolve().parents[1]
 build = root / "build"
 build.mkdir(exist_ok=True)
 
-paths = ElementTree.parse(root / "assets/icons/terminal.svg").getroot().findall("{*}path")
-if not paths or any(not path.attrib.get("d") for path in paths):
-    raise SystemExit("assets/icons/terminal.svg has no path data")
+def path_data(name: str) -> str:
+    paths = ElementTree.parse(root / "assets/icons" / name).getroot().findall("{*}path")
+    if not paths or any(not path.attrib.get("d") for path in paths):
+        raise SystemExit(f"assets/icons/{name} has no path data")
+    return " ".join(path.attrib["d"] for path in paths)
 
 panel = (root / "taskbar/panel.hpp.in").read_text(encoding="utf-8")
-panel = panel.replace("@TERMINAL_PATH@", " ".join(path.attrib["d"] for path in paths))
+panel = panel.replace("@WINDOWS_PATH@", path_data("brand-windows.svg"))
+panel = panel.replace("@TERMINAL_PATH@", path_data("terminal.svg"))
 (build / "taskbar-panel.hpp").write_text(panel, encoding="utf-8")
 
 protocol = (root / "windows/taskbar-protocol.h").read_text(encoding="utf-8")

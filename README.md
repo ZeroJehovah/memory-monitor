@@ -15,7 +15,7 @@ Windows 原生内存监控悬浮窗，以图标标识两行数据，分别显示
 
 3. 窗口在观察到第二份连续更新的 WSL 快照后开始显示数值。拖动可移动，右键菜单可退出或打开项目关于页；位置自动保存。
 
-Windows 徽标对应第一行；第二行 WSL/Linux 指标在悬浮窗和任务栏中都用 Tabler `>_` 终端图标标识。图标不依赖 WSL 内发行版名称。每行以一位小数显示「已用/总量 G　百分比」，斜杠两侧不加空格。每列至少预留两个整数位，两行的小数点和百分号上下对齐。数值超过两位整数时只加宽对应列。悬浮窗的小尺寸档与任务栏组件采用相同的 Segoe UI 字号、图标尺寸、列宽和间距；读数较宽时也按任务栏的 135 DIP 上限缩小字号。标准与大尺寸沿用同一布局放大。短数值在自己的列内右对齐，G 与百分比之间留一个普通空格。右键菜单可切换亮色/暗色主题和小、标准、大三个尺寸档，滚轮也可调尺寸；“关于”打开 [GitHub 源码仓库](https://github.com/ZeroJehovah/memory-monitor)，其他设置保存在 `data/window.ini`。拖动时暂停界面数据刷新，松开后显示最新值。素材来源和 MIT 许可见 [`assets/icons/README.md`](assets/icons/README.md)。
+第一行使用 Tabler 线框 Windows 徽标；第二行 WSL/Linux 使用 Tabler `>_` 终端图标。两种图标都在 9px 下以 1px 描边绘制，使用同一套开源图标的笔画风格和占用面积；终端符号也能表示 CLI，不依赖 WSL 内发行版名称。每行以一位小数显示「已用/总量 G　百分比」，斜杠两侧不加空格。每列至少预留两个整数位，两行的小数点和百分号上下对齐。数值超过两位整数时只加宽对应列。悬浮窗的小尺寸档与任务栏组件采用相同的 Segoe UI 字号、图标尺寸、列宽和间距；读数较宽时也按任务栏的 135 DIP 上限缩小字号。标准与大尺寸沿用同一布局放大。短数值在自己的列内右对齐，G 与百分比之间留一个普通空格。右键菜单可切换亮色/暗色主题和小、标准、大三个尺寸档，滚轮也可调尺寸；“关于”打开 [GitHub 源码仓库](https://github.com/ZeroJehovah/memory-monitor)，其他设置保存在 `data/window.ini`。拖动时暂停界面数据刷新，松开后显示最新值。图标来源和 MIT 许可见 [`assets/icons/README.md`](assets/icons/README.md)。
 
 `start.sh` 从当前 WSL 启动 Windows 程序和一个后台采集脚本，不执行启动、停止或重启发行版的命令。没有服务、计划任务或开机启动配置。脚本停止时不会关闭用户 WSL 会话。
 
@@ -33,7 +33,7 @@ Windows 和 WSL 每秒采样一次。窗口每秒取两边最新的有效数据�
 
 任务栏模式不使用 Windhawk 的进程、DLL、helper 或便携目录。`MemoryMonitor.exe` 通过远程内存写入和 `NtCreateThreadEx` 在 `explorer.exe` 中装载自己的 `MemoryMonitorTaskbar.dll`，再调用 DLL 内的启动和停止导出。DLL 在 Explorer 的任务栏 UI 线程上向 `SystemTrayFrameGrid` 插入一列，保留旧模组的实际重排效果：面板最多占 135 个逻辑像素，并按读数宽度收缩，任务按钮和托盘内容分别让出对应空间。
 
-面板、两行读数、高占用红色和 `MenuFlyout` 菜单均位于 Explorer 的 XAML 树中。任务栏使用 Segoe UI 原生数字、斜杠和百分号，Windows 徽标对齐物理像素，WSL 的 Tabler `>_` 使用整数物理像素描边（常见 9px 图标为 1px 描边）；宽容量通过选择较小字号适配，不缩放绘制后的整行。主程序退出或切回悬浮窗时会先移除面板和列，再卸载 DLL；主程序异常退出时，Explorer 内的 watchdog 会发现 feed 消失，清理 XAML 后自行卸载。资源管理器重启后，主进程会重新注入并恢复面板；恢复期间自动显示悬浮窗。
+面板、两行读数、高占用红色和 `MenuFlyout` 菜单均位于 Explorer 的 XAML 树中。任务栏使用 Segoe UI 原生数字、斜杠和百分号，两枚 Tabler 线框矢量图标在常见 9px 尺寸下使用 1px 描边；宽容量通过选择较小字号适配，不缩放绘制后的整行。主程序退出或切回悬浮窗时会先移除面板和列，再卸载 DLL；主程序异常退出时，Explorer 内的 watchdog 会发现 feed 消失，清理 XAML 后自行卸载。资源管理器重启后，主进程会重新注入并恢复面板；恢复期间自动显示悬浮窗。
 
 注入后的 DLL 内存会计入 Explorer 的资源口径。`scripts/measure-injected.ps1` 会同时记录主进程、Explorer 基线、注入期间均值和卸载后数值，避免把 Explorer 增量误算成主进程占用。
 

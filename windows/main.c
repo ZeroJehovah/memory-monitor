@@ -355,22 +355,46 @@ static int text_width(HDC dc,const wchar_t *text) {
 static int icon_slot_size(const panel_layout *layout) {
     return layout->row_height;
 }
+static int windows_coord(int origin,int size,int stroke,int coordinate_tenths) {
+    int inset=stroke/2;
+    int span=size>stroke?size-stroke:size;
+    return origin+inset+MulDiv(span,coordinate_tenths-40,160);
+}
 static void draw_windows_mark(HDC dc,int x,int y,int size,COLORREF color) {
-    int tile=(size-1)/2;
-    if (tile<1) tile=1;
-    HBRUSH brush=CreateSolidBrush(color);
-    if (!brush) return;
-    RECT squares[4]={
-        {x,y,x+tile,y+tile},
-        {x+size-tile,y,x+size,y+tile},
-        {x,y+size-tile,x+tile,y+size},
-        {x+size-tile,y+size-tile,x+size,y+size}
+    int stroke=(size+4)/9;
+    if (stroke<1) stroke=1;
+    LOGBRUSH brush={BS_SOLID,color,0};
+    HPEN pen=ExtCreatePen(PS_GEOMETRIC|PS_SOLID|PS_ENDCAP_ROUND|PS_JOIN_ROUND,
+                          (DWORD)stroke,&brush,0,NULL);
+    if (!pen) return;
+    HGDIOBJ old=SelectObject(dc,pen);
+    POINT frame[]={
+        {windows_coord(x,size,stroke,178),windows_coord(y,size,stroke,200)},
+        {windows_coord(x,size,stroke,58),windows_coord(y,size,stroke,185)},
+        {windows_coord(x,size,stroke,40),windows_coord(y,size,stroke,166)},
+        {windows_coord(x,size,stroke,40),windows_coord(y,size,stroke,74)},
+        {windows_coord(x,size,stroke,58),windows_coord(y,size,stroke,55)},
+        {windows_coord(x,size,stroke,178),windows_coord(y,size,stroke,40)},
+        {windows_coord(x,size,stroke,200),windows_coord(y,size,stroke,59)},
+        {windows_coord(x,size,stroke,200),windows_coord(y,size,stroke,180)},
+        {windows_coord(x,size,stroke,178),windows_coord(y,size,stroke,200)}
     };
-    for (size_t i=0;i<ARRAY_COUNT(squares);++i) FillRect(dc,&squares[i],brush);
-    DeleteObject(brush);
+    POINT divider_x[]={
+        {windows_coord(x,size,stroke,120),windows_coord(y,size,stroke,50)},
+        {windows_coord(x,size,stroke,120),windows_coord(y,size,stroke,190)}
+    };
+    POINT divider_y[]={
+        {windows_coord(x,size,stroke,40),windows_coord(y,size,stroke,120)},
+        {windows_coord(x,size,stroke,200),windows_coord(y,size,stroke,120)}
+    };
+    Polyline(dc,frame,(int)ARRAY_COUNT(frame));
+    Polyline(dc,divider_x,(int)ARRAY_COUNT(divider_x));
+    Polyline(dc,divider_y,(int)ARRAY_COUNT(divider_y));
+    SelectObject(dc,old);
+    DeleteObject(pen);
 }
 static int terminal_coord_x(int origin,int size,int coordinate) {
-    return origin+MulDiv(size,coordinate-5,14);
+    return origin+MulDiv(size>1?size-1:size,coordinate-5,14);
 }
 static int terminal_coord_y(int origin,int size,int coordinate) {
     return origin+MulDiv(size>1?size-1:size,coordinate-7,12);

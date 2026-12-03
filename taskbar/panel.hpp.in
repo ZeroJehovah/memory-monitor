@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0
 // Memory Monitor's two-row Windows XAML view. Create, update and destroy it
 // on the owning UI thread. The host chooses its parent and supplies readings.
-// Terminal icon: Tabler Icons, MIT (assets/icons/LICENSE-Tabler).
+// Row icons: Tabler Icons, MIT (assets/icons/LICENSE-Tabler).
 #ifndef MEMORY_MONITOR_TASKBAR_PANEL_HPP
 #define MEMORY_MONITOR_TASKBAR_PANEL_HPP
 #include <algorithm>
@@ -81,16 +81,9 @@ class TaskbarPanel {
                 row.text.Margin({advance,0,advance,0});
                 row.gap.Width(space);
             }
-            // Four equal Windows tiles with integral physical edges. Stretching
-            // a 12-unit path to an 8/9-pixel icon softened every straight edge.
-            const double tile=std::max(1.0,std::floor((height*scale-1)/2))/scale;
-            for (const auto& child : rows_[0].icon.as<Grid>().Children()) {
-                auto square=child.as<FrameworkElement>();
-                square.Width(tile);
-                square.Height(tile);
-            }
-            // Keep the terminal's horizontal stroke on whole physical pixels,
-            // including the common 9-pixel icon and smaller fitted readouts.
+            // Both Tabler marks use a one-pixel physical stroke at 9px.
+            rows_[0].icon.as<Shapes::Path>().StrokeThickness(
+                std::max(1.0,std::round(height*scale/9.0))/scale);
             rows_[1].icon.as<Shapes::Path>().StrokeThickness(
                 std::max(1.0,std::round(height*scale/9.0))/scale);
             // Feed padding is in monospace characters. Measure real columns so
@@ -147,12 +140,10 @@ public:
               <TextBlock x:Name="Percent" FontFamily="Segoe UI" TextLineBounds="Tight" TextAlignment="Right" Typography.NumeralAlignment="Tabular"/>
             </StackPanel>
             </StackPanel>)XAML";
-        const wchar_t* icons[]={LR"XAML(<Grid x:Name="Icon" VerticalAlignment="Bottom">
-            <Rectangle HorizontalAlignment="Left" VerticalAlignment="Top" Fill="{Binding Foreground, ElementName=Used}"/>
-            <Rectangle HorizontalAlignment="Right" VerticalAlignment="Top" Fill="{Binding Foreground, ElementName=Used}"/>
-            <Rectangle HorizontalAlignment="Left" VerticalAlignment="Bottom" Fill="{Binding Foreground, ElementName=Used}"/>
-            <Rectangle HorizontalAlignment="Right" VerticalAlignment="Bottom" Fill="{Binding Foreground, ElementName=Used}"/>
-            </Grid>)XAML",
+        const wchar_t* icons[]={LR"XAML(<Path x:Name="Icon" VerticalAlignment="Bottom" Stretch="Fill"
+                Stroke="{Binding Foreground, ElementName=Used}" StrokeThickness="1"
+                StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"
+                Data="@WINDOWS_PATH@"/>)XAML",
             LR"XAML(<Path x:Name="Icon" VerticalAlignment="Bottom" Stretch="Fill"
                 Stroke="{Binding Foreground, ElementName=Used}" StrokeThickness="1"
                 StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"
