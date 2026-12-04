@@ -33,7 +33,7 @@ Windows 和 WSL 每秒采样一次。窗口每秒取两边最新的有效数据�
 
 任务栏模式不使用 Windhawk 的进程、DLL、helper 或便携目录。`MemoryMonitor.exe` 通过远程内存写入和 `NtCreateThreadEx` 在 `explorer.exe` 中装载自己的 `MemoryMonitorTaskbar.dll`，再调用 DLL 内的启动和停止导出。DLL 在 Explorer 的任务栏 UI 线程上向 `SystemTrayFrameGrid` 插入一列，保留旧模组的实际重排效果：面板最多占 135 个逻辑像素，并按读数宽度收缩，任务按钮和托盘内容分别让出对应空间。
 
-面板、两行读数、高占用红色和 `MenuFlyout` 菜单均位于 Explorer 的 XAML 树中。任务栏使用 Segoe UI 原生数字、斜杠和百分号，两枚 Tabler 线框矢量图标为 11px，与文字垂直居中，并以整数物理像素尺寸和 1px 左右描边绘制；宽容量通过选择较小字号适配，不缩放绘制后的整行。主程序退出或切回悬浮窗时会先移除面板和列，再卸载 DLL；主程序异常退出时，Explorer 内的 watchdog 会发现 feed 消失，清理 XAML 后自行卸载。资源管理器重启后，主进程会重新注入并恢复面板；恢复期间自动显示悬浮窗。
+面板、两行读数、高占用红色和 `MenuFlyout` 菜单均位于 Explorer 的 XAML 树中。任务栏使用 Segoe UI 原生数字、斜杠和百分号，斜杠以相同字号轻微上移，使下沿对齐数字，两枚 Tabler 线框矢量图标为 11px，与文字垂直居中，并以整数物理像素尺寸和 1px 左右描边绘制；宽容量通过选择较小字号适配，不缩放绘制后的整行。主程序退出或切回悬浮窗时会先移除面板和列，再卸载 DLL；主程序异常退出时，Explorer 内的 watchdog 会发现 feed 消失，清理 XAML 后自行卸载。资源管理器重启后，主进程会重新注入并恢复面板；恢复期间自动显示悬浮窗。
 
 注入后的 DLL 内存会计入 Explorer 的资源口径。`scripts/measure-injected.ps1` 会同时记录主进程、Explorer 基线、注入期间均值和卸载后数值，避免把 Explorer 增量误算成主进程占用。
 

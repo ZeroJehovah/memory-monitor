@@ -78,6 +78,11 @@ class TaskbarPanel {
             for (auto& row : rows_) {
                 for (const auto& text : {row.used,row.total,row.percent,row.slash})
                     text.FontSize(size);
+                // Segoe UI's slash descends below the figures. Lift the native
+                // glyph by one pixel at 13px, preserving its shape and hinting.
+                TranslateTransform slashOffset;
+                slashOffset.Y(-std::round(px/13.0)/scale);
+                row.slash.RenderTransform(slashOffset);
                 row.icon.Width(iconSize);
                 row.icon.Height(iconSize);
                 row.text.Margin({advance,0,advance,0});
@@ -130,8 +135,8 @@ public:
             </Grid>)XAML";
         auto view=Markup::XamlReader::Load(markup).as<Grid>();
         readouts_=view.FindName(L"Rows").as<StackPanel>();
-        // Use actual font glyphs, on a common baseline. Tight bounds reserve
-        // cap-height space; native glyph overhangs fit in the row leading.
+        // Tight bounds reserve cap-height space for native font glyphs. fit()
+        // shifts only the slash to align its lower edge with the figures.
         const auto rowMarkup=LR"XAML(<StackPanel xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Orientation="Horizontal" Margin="0,4">
             @ICON@
