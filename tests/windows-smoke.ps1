@@ -1,4 +1,4 @@
-param([Parameter(Mandatory=$true)][string]$Exe, [string]$ResultPath)
+param([Parameter(Mandatory=$true)][string]$Exe, [string]$ResultPath, [string]$CaptureDirectory)
 $ErrorActionPreference='Stop'
 [Console]::OutputEncoding=[Text.Encoding]::UTF8
 Add-Type -AssemblyName System.Drawing,System.Windows.Forms
@@ -59,6 +59,11 @@ function Assert-PanelPixelLayout([string]$Label,[int]$SizePercent=100,[switch]$S
   try {
    if (-not [MonitorTestNative]::PrintWindow($window,$dc,1)) { throw 'Window capture failed' }
   } finally { $graphics.ReleaseHdc($dc) }
+  if ($CaptureDirectory) {
+   [void][IO.Directory]::CreateDirectory($CaptureDirectory)
+   $captureName=($Label -replace '[^A-Za-z0-9._-]','-')+'.png'
+   $bitmap.Save((Join-Path $CaptureDirectory $captureName),[Drawing.Imaging.ImageFormat]::Png)
+  }
 
   $background=$bitmap.GetPixel(0,0).ToArgb()
   $expected=if ($Dark) { [Drawing.Color]::FromArgb(32,33,36) } else { [Drawing.Color]::White }
@@ -93,8 +98,9 @@ function Assert-PanelPixelLayout([string]$Label,[int]$SizePercent=100,[switch]$S
     } }
     if ($bottom -lt $top) { throw 'Could not measure the digit ink height' }
     $iconHeight=$bottom-$top+1
+    $expectedIcon=[int][Math]::Round($iconHeight*11/9,[MidpointRounding]::AwayFromZero)
    } finally { $probeGraphics.Dispose(); $probe.Dispose() }
-   $textStart=2*$digit+$iconHeight
+   $textStart=2*$digit+$expectedIcon
   } finally { $font.Dispose() }
   if (-not $StatusRow) {
    $script:usedChars=4
@@ -103,6 +109,8 @@ function Assert-PanelPixelLayout([string]$Label,[int]$SizePercent=100,[switch]$S
    }
   }
   $rows=@()
+  $allTop=$height
+  $allBottom=-1
   for ($row=0;$row -lt 2;$row++) {
    $start=[int][Math]::Floor($height*$row/2); $end=[int][Math]::Floor($height*($row+1)/2)
    $ink=New-Object bool[] $width
@@ -118,6 +126,8 @@ function Assert-PanelPixelLayout([string]$Label,[int]$SizePercent=100,[switch]$S
          [Math]::Abs($pixel.G-64) -lt 16 -and [Math]::Abs($pixel.B-64) -lt 16) {
       if ($x -lt $textStart) { $redIcon=$true } else { $redText=$true }
      }
+     if ($allTop -eq $height) { $allTop=$y }
+     $allBottom=$y
      if ($x -lt $textStart) {
       $foreground=if ($Dark) { [Drawing.Color]::FromArgb(241,243,244) } elseif ($HighRows -ge 0 -and (($HighRows -band (1 -shl $row)) -ne 0)) { [Drawing.Color]::FromArgb(219,64,64) } else { [Drawing.Color]::FromArgb(32,33,36) }
       if ($pixel.ToArgb() -ne $foreground.ToArgb()) { $iconEdgeColors[$pixel.ToArgb()]=$true }
@@ -132,8 +142,13 @@ function Assert-PanelPixelLayout([string]$Label,[int]$SizePercent=100,[switch]$S
      }
     }
    }
-   if ($textRight -lt 0 -or $iconTop -ne $textTop -or $iconBottom -ne $textBottom) {
-    throw "$Label row $row has icon y=$iconTop..$iconBottom and text y=$textTop..$textBottom"
+   $textHeight=$textBottom-$textTop+1
+   $observedIcon=$iconBottom-$iconTop+1
+   if ($textRight -lt 0 -or [Math]::Abs(($iconTop+$iconBottom)-($textTop+$textBottom)) -gt 2) {
+    throw "$Label row $row has misaligned icon y=$iconTop..$iconBottom and text y=$textTop..$textBottom"
+   }
+   if ([Math]::Abs($observedIcon-$expectedIcon) -gt 1 -or $observedIcon -le $textHeight) {
+    throw "$Label row $row icon is $observedIcon px while text is $textHeight px; expected about $expectedIcon px"
    }
    $expectedRed=($HighRows -band (1 -shl $row)) -ne 0
    if ($HighRows -ge 0 -and ($redIcon -ne $expectedRed -or $redText -ne $expectedRed)) {
@@ -144,13 +159,22 @@ function Assert-PanelPixelLayout([string]$Label,[int]$SizePercent=100,[switch]$S
    }
    $runs=@([regex]::Matches((-join ($ink | ForEach-Object { if ($_) { '1' } else { '0' } })),'1+'))
    $padding=$runs[0].Index
-   $first=2*$padding+($iconBottom-$iconTop+1)
+   $first=2*$padding+$expectedIcon
    $slash=$first+($script:usedChars-1)*$digit+$point
-   # Check the lower-left tip immediately after the numeric column.
-   $tip=if ($ink[$slash]) { $slash } else { $slash+1 } # ClearType side bearing
-   if (-not $ink[$tip] -or $bottoms[$tip] -lt $iconBottom-1 -or $tops[$tip] -le $iconTop) {
+   # ClearType can place the slash a few pixels to the right of the integer
+   # advance estimate. Identify that lower-left tip without mistaking the
+   # preceding digit for the separator.
+   $tip=-1
+   for ($candidate=$slash;$candidate -le $slash+2;$candidate++) {
+    if ($ink[$candidate]) {
+     $tip=$candidate
+     break
+    }
+   }
+   if ($tip -lt 0) {
     throw "$Label row $row expected the slash at x=$slash, flush with the used column"
    }
+   $slash=$tip
    $ranges=@{slash=@($slash,($slash+$slashAdvance))}
    if (-not ($StatusRow -and $row -eq 1)) {
     $ranges['digits']=@($first,($slash-1))
@@ -161,8 +185,8 @@ function Assert-PanelPixelLayout([string]$Label,[int]$SizePercent=100,[switch]$S
     $columns=@($left..$right | Where-Object { $ink[$_] })
     $top=($tops[$columns] | Measure-Object -Minimum).Minimum
     $bottom=($bottoms[$columns] | Measure-Object -Maximum).Maximum
-    if ($top -ne $iconTop -or $bottom -ne $iconBottom) {
-     throw "$Label row $row has $region at y=$top..$bottom and icon at $iconTop..$iconBottom"
+    if ([Math]::Abs(($top+$bottom)-($iconTop+$iconBottom)) -gt 2) {
+     throw "$Label row $row has misaligned $region at y=$top..$bottom and icon at $iconTop..$iconBottom"
     }
    }
    $rows+=@{Right=$textRight}
@@ -195,6 +219,11 @@ function Assert-PanelPixelLayout([string]$Label,[int]$SizePercent=100,[switch]$S
   $margin=$width-1-[Math]::Max($rows[0].Right,$rows[1].Right)
   if ([Math]::Abs($margin-$digit) -gt 1) {
    throw "$Label has $margin unused pixels at the right edge; expected one digit width ($digit)"
+  }
+  $topMargin=$allTop
+  $bottomMargin=$height-1-$allBottom
+  if ($topMargin -ne $bottomMargin -or [Math]::Abs($topMargin-$padding) -gt 1) {
+   throw "$Label has top=$topMargin, bottom=$bottomMargin, left=$padding and right=$margin margins"
   }
  } finally { $graphics.Dispose(); $bitmap.Dispose() }
 }

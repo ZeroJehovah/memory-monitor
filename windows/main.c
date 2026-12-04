@@ -22,8 +22,8 @@ typedef struct {
     bool high;
 } panel_row;
 typedef struct {
-    int row_height, digit_width, point_width, field_width[FIELD_COUNT], suffix_width[FIELD_COUNT];
-    int edge_gap, icon_gap, percent_gap, text_x, first_y, row_step, client_width, client_height;
+    int row_height, icon_size, digit_width, point_width, field_width[FIELD_COUNT], suffix_width[FIELD_COUNT];
+    int padding, edge_gap, icon_gap, percent_gap, text_x, first_y, row_step, client_width, client_height;
 } panel_layout;
 static const wchar_t suffixes[]=L"/G%";
 typedef struct { HDC dc; HBITMAP bitmap; HGDIOBJ original; uint32_t *pixels; int width,height; } surface;
@@ -353,7 +353,11 @@ static int text_width(HDC dc,const wchar_t *text) {
     return GetTextExtentPoint32W(dc,text,(int)wcslen(text),&size)?size.cx:0;
 }
 static int icon_slot_size(const panel_layout *layout) {
-    return layout->row_height;
+    return layout->icon_size;
+}
+static int proportional_icon_size(int text_height) {
+    int icon=(text_height*11+4)/9;
+    return icon>text_height?icon:text_height;
 }
 static int icon_stroke(int logical_size) {
     int stroke=(logical_size+4)/9;
@@ -548,9 +552,7 @@ static int numeric_field_chars(int field) {
 static panel_layout measure_layout(HDC dc) {
     panel_layout layout={0};
     layout.row_height=app.ink.digit_height;
-    layout.first_y=dpi_scale(4);
-    layout.row_step=layout.row_height+dpi_scale(8);
-    layout.client_height=2*layout.first_y+layout.row_step+layout.row_height;
+    layout.icon_size=proportional_icon_size(layout.row_height);
     int digit_widths[10];
     if (GetCharWidth32W(dc,L'0',L'9',digit_widths)) {
         for (int i=0;i<10;++i)
@@ -558,9 +560,13 @@ static panel_layout measure_layout(HDC dc) {
     }
     if (!layout.digit_width) layout.digit_width=text_width(dc,L"0");
     layout.point_width=text_width(dc,L".");
-    layout.edge_gap=layout.digit_width;
+    layout.padding=layout.digit_width;
+    layout.edge_gap=layout.padding;
     layout.icon_gap=layout.digit_width;
     layout.percent_gap=text_width(dc,L" ");
+    layout.first_y=layout.padding;
+    layout.row_step=icon_slot_size(&layout)+dpi_scale(8);
+    layout.client_height=2*layout.first_y+layout.row_step+icon_slot_size(&layout);
     layout.text_x=layout.edge_gap+icon_slot_size(&layout)+layout.icon_gap;
     int numeric_width=0;
     for (int field=0;field<FIELD_COUNT;++field) {
@@ -643,10 +649,11 @@ static void paint_panel(HDC target,RECT rect) {
     SetBkMode(dc,TRANSPARENT);
     for (int i=0;i<2;++i) {
         SetTextColor(dc,app.rows[i].high?RGB(219,64,64):app.text_color);
-        int y=layout.first_y+i*layout.row_step-app.ink.digit_top;
+        int icon_y=layout.first_y+i*layout.row_step;
+        int y=icon_y+(icon_slot_size(&layout)-layout.row_height)/2-app.ink.digit_top;
         draw_row_text(dc,&app.rows[i],&layout,y);
         COLORREF color=app.rows[i].high?RGB(219,64,64):app.text_color;
-        draw_icon_mark_aa(dc,layout.edge_gap,layout.first_y+i*layout.row_step,
+        draw_icon_mark_aa(dc,layout.edge_gap,icon_y,
                           icon_slot_size(&layout),color,i!=0);
     }
     BitBlt(target,0,0,width,height,dc,0,0,SRCCOPY);
