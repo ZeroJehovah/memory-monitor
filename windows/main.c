@@ -425,9 +425,9 @@ static void draw_terminal_mark_raster(HDC dc,int x,int y,int logical_size,int ra
     SelectObject(dc,old);
     DeleteObject(pen);
 }
-/* GDI's Polyline is deliberately non-antialiased. Render each small mark at
-   4x into an opaque background and let HALFTONE produce the same intermediate
-   edge shades that the taskbar's XAML vector path gets at 9px. */
+/* GDI's Polyline is deliberately non-antialiased. Render each floating-window
+   mark at 4x into an opaque background and let HALFTONE produce the same
+   intermediate edge shades that its 9px XAML counterpart gets. */
 static void draw_icon_mark_aa(HDC target,int x,int y,int size,COLORREF color,bool terminal) {
     const int raster_scale=4;
     if (size<=0) return;

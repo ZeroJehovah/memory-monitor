@@ -1,6 +1,6 @@
 # Row icons
 
-The application draws the Tabler Windows brand mark and open `>_` terminal mark in native code. Their matching outlined style balances the two labels at the common 9px display size. The earlier Bootstrap SVG/ICO artwork remains in the source tree for reference only; the build package omits those legacy files.
+The application draws the Tabler Windows brand mark and open `>_` terminal mark in native code. Their matching outlined style balances the two labels; the floating window uses 9px marks and the taskbar panel centers them at 11px. The earlier Bootstrap SVG/ICO artwork remains in the source tree for reference only; the build package omits those legacy files.
 
 The legacy Windows and Ubuntu artwork comes from [Bootstrap Icons](https://github.com/twbs/icons), pinned at commit [`8ead55224786ab489ad7e5db78b3ab23b2045934`](https://github.com/twbs/icons/tree/8ead55224786ab489ad7e5db78b3ab23b2045934). The original SVGs and upstream MIT license remain in the source repository but are not included in the build package.
 
@@ -8,4 +8,4 @@ Both display modes use the [Tabler Windows brand icon](https://github.com/tabler
 
 The legacy ICO generation script is not part of the application build or runtime.
 
-The taskbar panel draws both marks as XAML vectors; the floating window draws matching paths with GDI. Both use the digit ink height and theme or high-usage color, with no external images or icon fonts loaded at runtime.
+The taskbar panel draws both marks as XAML vectors; the floating window draws matching paths with GDI. Both follow theme or high-usage color, with no external images or icon fonts loaded at runtime.
