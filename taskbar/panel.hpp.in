@@ -69,6 +69,7 @@ class TaskbarPanel {
             digit.FontSize(size);
             digit.Measure({100,100});
             const double advance=std::ceil(digit.DesiredSize().Width*scale)/scale;
+            const double digitHeight=std::max(1.0,std::ceil(digit.DesiredSize().Height*scale))/scale;
             digit.Text(L"0 0");
             digit.Measure({100,100});
             const double spacedWidth=digit.DesiredSize().Width;
@@ -78,11 +79,14 @@ class TaskbarPanel {
             for (auto& row : rows_) {
                 for (const auto& text : {row.used,row.total,row.percent,row.slash})
                     text.FontSize(size);
-                // Segoe UI's slash descends below the figures. Lift the native
-                // glyph by one pixel at 13px, preserving its shape and hinting.
-                TranslateTransform slashOffset;
-                slashOffset.Y(-std::round(px/13.0)/scale);
-                row.slash.RenderTransform(slashOffset);
+                // Keep the native baseline and clip the slash's descender to
+                // the figures' tight line box without rescaling its strokes.
+                row.slash.Measure({100,100});
+                RectangleGeometry slashClip;
+                slashClip.Rect({0,0,
+                    static_cast<float>(std::ceil(row.slash.DesiredSize().Width*scale)/scale),
+                    static_cast<float>(digitHeight)});
+                row.slash.Clip(slashClip);
                 row.icon.Width(iconSize);
                 row.icon.Height(iconSize);
                 row.text.Margin({advance,0,advance,0});
@@ -136,7 +140,7 @@ public:
         auto view=Markup::XamlReader::Load(markup).as<Grid>();
         readouts_=view.FindName(L"Rows").as<StackPanel>();
         // Tight bounds reserve cap-height space for native font glyphs. fit()
-        // shifts only the slash to align its lower edge with the figures.
+        // clips only the slash to match both edges of the figures.
         const auto rowMarkup=LR"XAML(<StackPanel xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Orientation="Horizontal" Margin="0,4">
             @ICON@
