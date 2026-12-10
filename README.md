@@ -19,20 +19,38 @@ Windows 原生内存监控悬浮窗，以图标标识两行数据，分别显示
 
 `start.sh` 从当前 WSL 启动 Windows 程序和一个后台采集脚本，不执行启动、停止或重启发行版的命令。没有 Windows 侧的服务、计划任务或开机启动配置，脚本停止时也不会关闭用户 WSL 会话。
 
-可选的 WSL 内自启动（`scripts/autostart.sh`）只做一件事：当 Windows 读取端正在运行时，在 WSL 内部启动采集器。它不启动发行版、不启动 Windows 程序，读取端未运行或租约过期时静默退出。适合由 WSL 自己的调度器在发行版启动后调用，例如用户 crontab（路径按实际安装目录替换）：
+可选的 WSL 内自启动由一个 systemd 用户单元负责，单元只运行采集器本身，不启动发行版、不启动 Windows 程序：
 
-```cron
-@reboot /path/to/start-memory-monitor-collector
-* * * * * /path/to/start-memory-monitor-collector
+```ini
+# ~/.config/systemd/user/memory-monitor-collector.service
+[Unit]
+Description=memory-monitor WSL collector
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/bash /mnt/d/Apps/MemoryMonitor/wsl/collector.sh /mnt/d/Apps/MemoryMonitor/data
+Restart=always
+RestartSec=30
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target
 ```
 
-包装脚本通常只是 `exec bash /mnt/d/Apps/MemoryMonitor/scripts/autostart.sh /mnt/d/Apps/MemoryMonitor`。采集器已有单实例锁，重复调用不会叠加进程；读取端关闭后采集器会自行退出，周期任务随后也只会静默退出。
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now memory-monitor-collector.service
+journalctl --user -u memory-monitor-collector -n 20
+```
+
+读取端关闭时采集器按租约自行退出，单元在 `RestartSec` 之后重试，因此不需要额外的包装脚本。配置了该单元后，`start.sh` 只会启动查看器并重启单元，不再另外启动采集进程。
 
 Windows 和 WSL 每秒采样一次。窗口每秒取两边最新的有效数据，一起更新两行。任一侧采集失败或连续 3 秒没有新样本，该行显示 `- / - -`。三个短横线在原列内右对齐，恢复后自动换回数值。
 
 悬浮窗和任务栏都按行提示高占用。Windows 和 WSL 默认阈值均为 **90%**。某一行的实际占用率达到阈值时，该行所有文字与图标一起变红。占用下降或采样失效时，恢复正常主题色。
 
-关闭窗口会删除会话文件，脚本通常在下一秒退出；窗口异常退出后，脚本在租约停止更新约 20 秒后退出。重新启动或 WSL 自然退出后再次使用，请重新执行上述 WSL 启动命令；配置了 WSL 内自启动时，采集器会在读取端可用后自动回来。直接双击 EXE 仅启动读取端，不会自动启动 WSL 或采集脚本。
+关闭窗口会删除会话文件，脚本通常在下一秒退出；窗口异常退出后，脚本在租约停止更新约 20 秒后退出。重新启动查看器或 WSL 重启后，配置了 systemd 用户单元时采集器会在 30 秒内自动回来，否则重新执行上述 WSL 启动命令。直接双击 EXE 仅启动读取端，不会自动启动 WSL 或采集脚本。
 
 这里的「总量」表示系统可管理的物理内存总量；「当前可用」是仍可分配的量。已用量统一由总量减当前可用量得到。Windows 与 WSL 是两个观察视角，不能相加。
 
