@@ -31,8 +31,8 @@ python3 "$repo/scripts/package-taskbar.py"
     -municode -mwindows -static -Wl,--gc-sections -Wl,--no-insert-timestamp -s \
     -luser32 -lgdi32 -lshell32 -ladvapi32 -lole32 -o "$output/MemoryMonitor.exe"
 mkdir -p "$output/scripts" "$output/wsl" "$output/assets/icons" "$output/licenses"
-cp -- "$repo/scripts/start.sh" "$repo/scripts/launch.ps1" "$repo/scripts/measure.ps1" \
-    "$repo/scripts/measure-injected.ps1" "$output/scripts/"
+cp -- "$repo/scripts/start.sh" "$repo/scripts/autostart.sh" "$repo/scripts/launch.ps1" \
+    "$repo/scripts/measure.ps1" "$repo/scripts/measure-injected.ps1" "$output/scripts/"
 cp -- "$repo/wsl/collector.sh" "$repo/wsl/collector-lib.sh" "$output/wsl/"
 cp -- "$repo/VERSION" "$repo/README.md" "$output/"
 cp -- "$repo/assets/icons/README.md" "$repo/assets/icons/brand-windows.svg" \
